@@ -1,0 +1,50 @@
+Halcyon — a local inference fork of PolyStrata for Qwen4-35B-A3B on 8 GiB GPUs
+===========================================================================
+
+This repository is a modified fork. It combines the following upstream
+projects; all of them are redistributed here under their own licenses, with
+their copyright notices kept intact.
+
+1. PolyStrata (base)
+   License : MIT (see LICENSE)
+   Files   : everything not listed below (engine/, terminal/, tools/, docs/, ...)
+   Upstream: https://github.com/simplexai-labs/PolyStrata
+   Base    : commit 5d1dc8a09 (engine/) and commit e61f1179f (terminal/)
+             plus upstream cherry-picks 541b52b54 (engine: pinned_upload.hpp
+             and double-buffered fill_expert_cache) and 461599a9c
+             (terminal: reasoning_loop_recovery="recover" for Qwen4)
+   Notice  : Copyright (c) 2026 Niko1221 and the Strata contributors
+             Copyright (c) 2026 VecSzn and the PolyStrata contributors
+   Changes : Halcyon adds its own engine/serve patches on top of PolyStrata —
+             see PATCHES.md for the file-by-file list of changes.
+
+2. Qwen4-8G-Turbo (engine performance patch)
+   License : Apache License 2.0 (see third_party/turbo-qwen4-8g/LICENSE-APACHE)
+   File    : third_party/turbo-qwen4-8g/qwen4-sm89.patch
+   Upstream: https://github.com/appergb/Qwen4-8G-Turbo (main, Dec 2026)
+   Notice  : Copyright 2026 Qwen4-8G-Turbo Contributors
+   Changes : the patch is applied inside engine/; the engine sources were
+             further modified by Halcyon (see PATCHES.md).
+
+3. Basalt v0.9.0 (conversation-cache helpers)
+   License : MIT (see third_party/basalt/LICENSE)
+   Files   : engine/src/poly/prefix_anchor.hpp
+             engine/src/poly/idle_expiry.hpp
+             engine/src/poly/conv_cache.hpp
+             terminal/serve/session_fifo.py
+   Upstream: Basalt v0.9.0 source tree (see file headers)
+   Notice  : Copyright (c) 2026 Jesús Gulfo
+   Changes : the files are copied verbatim (session_fifo.py verbatim; the three
+             headers with a provenance comment added at the top of each).
+             conv_cache.hpp is not compiled in. The `/v1/session-activity`
+             endpoint and `x-session-affinity` session-id handling in
+             terminal/serve/server.py follow the same design (re-implemented
+             for PolyStrata's server.py).
+
+4. Pi extension (optional client helper, not part of the engine)
+   File    : extras/pi/session-activity.ts
+   License : same MIT terms as this repository (see LICENSE)
+
+The model weights are NOT part of this repository; they are distributed by
+their own authors under their own licenses (Qwen4-35B-A3B model license,
+the ISTA-DASLab GSQ-RCO quantization, etc.). Download them yourself.

@@ -1,0 +1,14 @@
+# runtime / personal data (never commit)
+runtime/
+conv-cache/
+sessions/
+*.log
+*.log.*
+oct-cache/
+*.bcs
+*.tmp
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+*.bak*
