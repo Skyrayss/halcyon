@@ -15,7 +15,7 @@
 | 项 | 实测环境 |
 |---|---|
 | 显卡 | NVIDIA RTX 5060 Laptop **8 GiB 显存**，sm_120（Blackwell）|
-| 内存 | **16 GiB 级**（实测 15.4 GiB）；zram 7 GiB |
+| 内存 | **16 GB 物理**（实测 **15.0 GiB 可用**，15,409 MiB；固件/核显保留 ~1 GiB）；zram 8 GiB |
 | CPU | Intel Core Ultra 7 251HX（18 核：6 P + 12 E）|
 | 系统 | Linux x86_64（**Kubuntu 26.04.1 LTS**，Ubuntu 26.04.1 + KDE Plasma）|
 | 驱动 | 620.73.04（支持 CUDA 13.x）|
@@ -31,7 +31,7 @@
 > 内存不够时去掉 `--lock-experts`（冷专家会从 SSD 读，速度变慢）；
 > 降低 `STRATA_POLY_MIRROR_SPARE_GIB` **省不了内存**（空槽不占内存页），只会少掉专家落脚的地方。
 
-## 实测数据（RTX 5060 Laptop 8G + Intel Core Ultra 7 251HX + 15.4G 内存 + Kubuntu 26.04）
+## 实测数据（RTX 5060 Laptop 8G + Intel Core Ultra 7 251HX + 16G 内存（15.0 GiB 可用）+ Kubuntu 26.04）
 
 | 项 | 数值 |
 |---|---|

@@ -13,7 +13,7 @@ Halcyon = PolyStrata (engine + Python serve + web monitor)
 + a set of patches aimed at **one thing**: keeping a long coding-agent task on a small GPU
 fast and cache-consistent (no re-reading the prompt, no dropped KV, no quality loss).
 
-Tested on: NVIDIA RTX 5060 Laptop 8 GiB (sm_120), Intel Core Ultra 7 251HX (18 cores), 15.4 GiB RAM, Kubuntu 26.04, CUDA 13.1.
+Tested on: NVIDIA RTX 5060 Laptop 8 GiB (sm_120), Intel Core Ultra 7 251HX (18 cores), 15.0 GiB usable RAM (16 GB physical), Kubuntu 26.04, CUDA 13.1.
 Model: Qwen4-35B-A3B **GSQ-RCO IQ3_XXS** main weights (35B MoE, ~3B active, ~3.25-bit) + **Q8_0** ngram PLE/engram table
 (the PLE table is Q8_0, not IQ3; read on demand with `--ple-direct`).
 Weights are not in this repo — see "Model files" below.
@@ -140,8 +140,8 @@ Tested on (the machine these numbers come from):
 | CUDA toolkit | 13.1 (`nvcc`), build with `-DCMAKE_CUDA_ARCHITECTURES=120-real` |
 | Compiler / build | gcc 15.2, CMake, Ninja |
 | CPU | Intel Core Ultra 7 251HX (18 cores: 6 P + 12 E) |
-| RAM | 15.4 GiB (16 GiB class) minimum for this config |
-| Swap | zram (7 GiB) recommended; the pinned expert cache may be compressed there |
+| RAM | 16 GB physical (15.0 GiB usable) minimum for this config |
+| Swap | zram (8 GiB) recommended; the pinned expert cache may be compressed there |
 | Disk | ~35 GiB model files (IQ3_XXS main ~14.5 GiB + Q8_0 PLE ~20.3 GiB) + up to 16 GiB conversation disk tier (configurable) |
 | Python | 3.14, stdlib + `jinja2` (chat template); see `terminal/requirements.txt` |
 
