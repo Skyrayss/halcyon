@@ -128,6 +128,83 @@ Vision (1280x720 screenshot, 951 input tokens with text): cold (encoder start 1.
 prompt read **6.0 s**, whole request 8.8 s; warm (same image cached in /dev/shm) prompt read **0.3 s**,
 whole request 0.9 s.
 
+## Measured on a second long run (two tasks + one compaction, 213 requests / 112 min / 504K context)
+
+Same machine and engine, `reasoning.effort=xhigh`. One session ran two tasks back to back:
+
+1. Tianqiong Shengcheng (req 1–127, 73 min)
+2. Floating Isle (req 128–213, 40 min) — Pi triggered a context compaction at 504K context (req 140)
+
+1-second `/metrics` sampling, 6,754 samples.
+
+| | value |
+|---|---|
+| requests / wall time | 213 / 112.6 min |
+| generation time | 4,929 s (82.2 min) |
+| output tokens | 519,163 |
+| average decode | 104.1 tok/s (active-second mean) / 105.3 (output ÷ generation seconds) |
+| per-request decode | median 103.0, min 56.5, max 153.4 |
+| context peak | 504,173 / 512K |
+| prompt read | median 0.88 s, p90 4.7 s, 507 s total (7.5% of wall time) |
+| MTP acceptance | median 74% |
+
+Segments:
+
+| segment | req | gen s | decode median | decode mean | context peak | output |
+|---|---:|---:|---:|---:|---:|---:|
+| task 1 Tianqiong Shengcheng | 1–127 | 3,348 | 108.6 | 110.8 | 419K | 378,928 |
+| task 2 Floating Isle (before compaction) | 128–139 | 1,006 | 82.7 | 82.5 | 504K | 77,656 |
+| the compaction call itself | 140 | 82 | 66.2 | 65.9 | 188K | 6,072 |
+| task 2 Floating Isle (after compaction) | 141–213 | 440 | 108.5 | 109.4 | 125K | 56,507 |
+
+By context length (during generation, 1 s samples):
+
+| context | samples | decode median | decode mean |
+|---|---:|---:|---:|
+| 0–50K | 711 | 108.1 | 110.9 |
+| 50–100K | 388 | 118.6 | 124.7 |
+| 100–150K | 575 | 119.3 | 123.5 |
+| 150–200K | 459 | 119.6 | 115.3 |
+| 200–250K | 415 | 111.9 | 114.8 |
+| 250–300K | 347 | 101.0 | 103.3 |
+| 300–350K | 391 | 104.5 | 104.8 |
+| 350–400K | 446 | 89.4 | 87.7 |
+| 400–450K | 515 | 77.5 | 78.5 |
+| 450–500K | 549 | 90.1 | 87.7 |
+| 500–504K | 133 | 74.5 | 74.3 |
+
+By output type (1 s samples):
+
+| type | samples | median | mean |
+|---|---:|---:|---:|
+| thinking | 2,850 | 95.8 | 93.9 |
+| tool arg: write | 1,301 | 127.2 | 123.4 |
+| tool arg: edit | 561 | 116.1 | 115.6 |
+| tool arg: bash | 77 | 100.9 | 105.8 |
+| tool arg: read | 24 | 81.3 | 87.9 |
+| tool arg: todo | 6 | 112.3 | 109.9 |
+| answering | 107 | 79.2 | 85.2 |
+
+Resources (112.6 min window):
+
+| | mean | median | peak | min |
+|---|---:|---:|---:|---:|
+| RAM used (15.0 GiB usable) | 13.16 GiB | 13.12 | 14.03 | 10.94 |
+| swap used (8 GiB zram) | 4.08 GiB | 4.07 | 5.42 | 1.69 |
+| VRAM used (8 GiB) | 7.75 GiB | 7.75 | 7.75 | 7.65 |
+| GPU utilization | 68.3% | 90% | 100% | 0% |
+| GPU temperature | 61.7 C | 63 | 77 | 40 |
+| GPU power | 53.8 W | 61.9 | 94.8 | 4.6 |
+| GPU expert count | 2,912 | 2,849 | 4,391 | 1,227 |
+
+Disk:
+
+| | value |
+|---|---|
+| SSD read | 508 GB (cold experts read back from the SSD) |
+| SSD write | ~12 GB (3 conversation snapshot parks ≈ 9 GB) |
+| zram swap compressed writes | 100+ GB (in RAM, not disk wear) |
+
 ## Runtime requirements
 
 Tested on (the machine these numbers come from):
