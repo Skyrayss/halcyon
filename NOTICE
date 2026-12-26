@@ -34,7 +34,8 @@ their copyright notices kept intact.
    License : Apache License 2.0 (full text at LICENSE-APACHE and
              third_party/turbo-qwen4-8g/LICENSE-APACHE)
    File    : third_party/turbo-qwen4-8g/qwen4-sm89.patch
-   Upstream: https://github.com/appergb/Qwen4-8G-Turbo (main, Dec 2026)
+   Upstream: https://github.com/appergb/Qwen4-8G-Turbo (now appergb/MoE-Turbo)
+             commit 69dbeec (2026-12-22), sha256 d60418a98d4971b9…
    Notice  : Copyright 2026 Qwen4-8G-Turbo Contributors
    Changes : the patch is applied inside engine/; the engine sources were
              further modified by Halcyon (see PATCHES.md). Per Apache-2.0
