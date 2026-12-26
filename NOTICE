@@ -6,7 +6,7 @@ projects; all of them are redistributed here under their own licenses, with
 their copyright notices kept intact.
 
 1. PolyStrata (base)
-   License : MIT (see LICENSE)
+   License : MIT (see LICENSE) — Halcyon's own patches/docs are MIT as well
    Files   : everything not listed below (engine/, terminal/, tools/, docs/, ...)
    Upstream: https://github.com/simplexai-labs/PolyStrata
    Base    : commit 5d1dc8a09 (engine/) and commit e61f1179f (terminal/)
@@ -19,7 +19,8 @@ their copyright notices kept intact.
              see PATCHES.md for the file-by-file list of changes.
 
 2. Qwen4-8G-Turbo (engine performance patch)
-   License : Apache License 2.0 (see third_party/turbo-qwen4-8g/LICENSE-APACHE)
+   License : Apache License 2.0 (full text at LICENSE-APACHE and
+             third_party/turbo-qwen4-8g/LICENSE-APACHE)
    File    : third_party/turbo-qwen4-8g/qwen4-sm89.patch
    Upstream: https://github.com/appergb/Qwen4-8G-Turbo (main, Dec 2026)
    Notice  : Copyright 2026 Qwen4-8G-Turbo Contributors

@@ -287,6 +287,13 @@ python3 -u -m serve.server --engine strata --config /path/to/strata_turbo.json \
 The server speaks the OpenAI Responses API (`/v1/responses`) and the PolyStrata
 web monitor is at `http://127.0.0.1:8081/`.
 
+## Architecture note (Basalt modules)
+
+`prefix_anchor.hpp`, `idle_expiry.hpp`, `conv_cache.hpp` (Basalt v0.9.0) are pure-CPU headers (byte-stream
+matching / idle expiry), and `session_fifo.py` is plain Python — none of them touch CUDA or the GPU.
+Basalt itself only supports Blackwell (sm_120 / RTX 50), but only these GPU-independent modules were copied,
+so they work on any architecture the engine is built for.
+
 ## Layout note
 
 `engine/` is PolyStrata `5d1dc8a09` (+ cherry-pick `541b52b54`) + `qwen4-sm89.patch` + our patches.
@@ -295,7 +302,16 @@ The other directories follow `e61f1179f`.
 
 ## License
 
-MIT (see [LICENSE](LICENSE)), except: the Turbo patch in `third_party/turbo-qwen4-8g/`
-is Apache-2.0 (license copy included), and three headers come from Basalt v0.9.0
-(MIT — license copy in `third_party/basalt/LICENSE`). See [NOTICE](NOTICE).
-Model weights are not in this repository and follow their own licenses.
+This repository is **dual/mixed licensed**:
+
+- **Apache License 2.0** (full text: [LICENSE-APACHE](LICENSE-APACHE)) — the
+  `qwen4-sm89.patch` from [appergb/Qwen4-8G-Turbo](https://github.com/appergb/Qwen4-8G-Turbo)
+  (© 2026 Qwen4-8G-Turbo Contributors). It is applied inside `engine/`, so the engine
+  changes it contributes are distributed under Apache-2.0 (copy in `third_party/turbo-qwen4-8g/`).
+- **MIT** ([LICENSE](LICENSE)) — PolyStrata base code (© 2026 Niko1221 / Strata contributors,
+  © 2026 VecSzn / PolyStrata contributors), the Basalt v0.9.0 files
+  (`prefix_anchor.hpp`, `idle_expiry.hpp`, `conv_cache.hpp`, `session_fifo.py`;
+  © 2026 Jesús Gulfo, see `third_party/basalt/LICENSE`), and Halcyon's own patches/docs
+  (© 2026 skyrayss and the Halcyon contributors).
+
+Model weights are not in this repository and follow their own licenses. See [NOTICE](NOTICE).

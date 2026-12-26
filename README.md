@@ -291,6 +291,7 @@ python3 -u -m serve.server --engine strata --config /path/to/strata_turbo.json \
 ## 已知限制
 
 - 只在 RTX 5060 Laptop 8 GiB（sm_120）+ 16 GiB RAM + Kubuntu 26.04 + CUDA 13.1 上实测过；其它显卡按自己的 arch 重编
+- 从 Basalt v0.9.0 搬来的 `prefix_anchor.hpp` / `idle_expiry.hpp` / `conv_cache.hpp` 是纯 CPU 头文件（token 字节匹配、空闲判定），与显卡架构无关；`session_fifo.py` 是纯 Python。Basalt 本身只支持 Blackwell（sm_120 / 50 系），但我们只搬了这几个跟 GPU 无关的模块，所以它们在别的显卡上也能用
 - 单槽（`total_slots 1`），面向单用户单任务；多人并发用多槽配置（未调过）
 - 内存需要 16 GiB 级（`--lock-experts` 把 ~7.1 GiB 冷专家锁在内存里）；内存更少就去掉 `--lock-experts`（冷专家从 SSD 读，变慢）
 - 只针对 Qwen4-35B-A3B GSQ-RCO IQ3_XXS 这套权重调过参；别的模型/量化用 PolyStrata 原版配置
@@ -313,10 +314,14 @@ python3 -u -m serve.server --engine strata --config /path/to/strata_turbo.json \
 
 ## 许可与致谢
 
-- PolyStrata（MIT，© 2026 Niko1221 / Strata contributors、© 2026 VecSzn / PolyStrata contributors）
-- `qwen4-sm89.patch` 来自 appergb/Qwen4-8G-Turbo（Apache-2.0）
-- `prefix_anchor.hpp` / `idle_expiry.hpp` / `conv_cache.hpp` / `session_fifo.py` 来自 Basalt v0.9.0
-  （MIT，© 2026 Jesús Gulfo；见 `third_party/basalt/LICENSE`）
-- 模型权重不在本仓库内，按各自作者的许可分发
+本仓库是**混合许可**：
 
-详见 [NOTICE](NOTICE) 与 [LICENSE](LICENSE)（除 Apache-2.0 的 Turbo 补丁与 Basalt MIT 头文件外，本仓库为 MIT）。
+- **Apache License 2.0**（全文见 [LICENSE-APACHE](LICENSE-APACHE)）：
+  `qwen4-sm89.patch` 来自 [appergb/Qwen4-8G-Turbo](https://github.com/appergb/Qwen4-8G-Turbo)（© 2026 Qwen4-8G-Turbo Contributors），
+  该补丁已合入 `engine/`，因此 `engine/` 中由它带来的改动按 Apache-2.0 分发（副本在 `third_party/turbo-qwen4-8g/`）。
+- **MIT**（[LICENSE](LICENSE)）：PolyStrata 基础代码（© 2026 Niko1221 / Strata contributors、© 2026 VecSzn / PolyStrata contributors）、
+  Basalt v0.9.0 的 `prefix_anchor.hpp` / `idle_expiry.hpp` / `conv_cache.hpp` / `session_fifo.py`（© 2026 Jesús Gulfo，见 `third_party/basalt/LICENSE`）、
+  Halcyon 自己的补丁与文档（© 2026 skyrayss and the Halcyon contributors）。
+- 模型权重不在本仓库内，按各自作者的许可分发。
+
+两份许可全文都在仓库里：[LICENSE](LICENSE)（MIT）、[LICENSE-APACHE](LICENSE-APACHE)（Apache-2.0）；逐项来源见 [NOTICE](NOTICE)。
