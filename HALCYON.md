@@ -10,6 +10,8 @@ other cards: rebuild for your arch.
 
 Halcyon = PolyStrata (engine + Python serve + web monitor)
 + the Apache-2.0 `qwen4-sm89.patch` from [appergb/Qwen4-8G-Turbo](https://github.com/appergb/Qwen4-8G-Turbo)
++ byte-stream respell and the single-slot session queue copied verbatim from
+  Basalt v0.9.0 (MIT)
 + a set of patches aimed at **one thing**: keeping a long coding-agent task on a small GPU
 fast and cache-consistent (no re-reading the prompt, no dropped KV, no quality loss).
 

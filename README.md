@@ -4,7 +4,8 @@
 
 基于 [PolyStrata](https://github.com/simplexai-labs/PolyStrata) 改（fork），合入
 [appergb/Qwen4-8G-Turbo](https://github.com/appergb/Qwen4-8G-Turbo) 的 `qwen4-sm89.patch`（Apache-2.0），
-再加上针对 8G 显存和长任务改的部分：专家在显存 / 内存 / 固态之间流动，长任务不重读，单槽会话排队。
+并从 [Basalt](https://github.com/jesdga95/basalt) v0.9.0（MIT）原样搬来字节流匹配 respell（长任务不重读）
+和单槽会话排队；再加上针对 8G 显存和长任务改的部分：专家在显存 / 内存 / 固态之间流动、检查点重排、VISION_RESERVE 等。
 
 模型是 Qwen4-35B-A3B（GSQ-RCO IQ3_XXS 主权重 + Q8_0 PLE 表），权重不在仓库里。
 英文说明 [HALCYON.md](HALCYON.md)，逐文件改动 [PATCHES.md](PATCHES.md)，版权与来源 [NOTICE](NOTICE)。
