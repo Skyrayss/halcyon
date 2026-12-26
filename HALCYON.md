@@ -314,4 +314,4 @@ This repository is **dual/mixed licensed**:
   © 2026 Jesús Gulfo, see `third_party/basalt/LICENSE`), and Halcyon's own patches/docs
   (© 2026 skyrayss and the Halcyon contributors).
 
-Model weights are not in this repository and follow their own licenses. See [NOTICE](NOTICE).
+Model weights are not in this repository and follow their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [NOTICE](NOTICE).

@@ -324,4 +324,4 @@ python3 -u -m serve.server --engine strata --config /path/to/strata_turbo.json \
   Halcyon 自己的补丁与文档（© 2026 skyrayss and the Halcyon contributors）。
 - 模型权重不在本仓库内，按各自作者的许可分发。
 
-两份许可全文都在仓库里：[LICENSE](LICENSE)（MIT）、[LICENSE-APACHE](LICENSE-APACHE)（Apache-2.0）；逐项来源见 [NOTICE](NOTICE)。
+两份许可全文都在仓库里：[LICENSE](LICENSE)（MIT）、[LICENSE-APACHE](LICENSE-APACHE)（Apache-2.0）；逐项来源与修改说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [NOTICE](NOTICE)。
