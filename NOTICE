@@ -1,17 +1,21 @@
 Halcyon — a local inference fork of PolyStrata for Qwen4-35B-A3B on 8 GiB GPUs
-===========================================================================
+============================================================================
 
 OVERVIEW OF LICENSES IN THIS REPOSITORY
 ---------------------------------------
-- Root LICENSE-APACHE : full Apache License 2.0 text — covers the Qwen4-8G-Turbo
-                        patch (third_party/turbo-qwen4-8g/qwen4-sm89.patch) and
-                        the changes it contributes inside engine/.
 - Root LICENSE        : MIT — covers PolyStrata base code, the Basalt v0.9.0
                         files, and Halcyon's own patches and docs.
+- Root LICENSE-APACHE : full Apache License 2.0 text — covers the parts of
+                        MoE-Turbo v1.2.0 kept in engine/ (the S3-FIFO PLE row
+                        cache and its persistence in engine/src/ngram/ple_reader.cpp)
+                        and the GDN/QSA kernels credited to Infernix / NInfer
+                        and Basalt.
 - engine/third_party/ : vendored third-party code (llama.cpp/ggml, xgrammar,
                         zstd, stb, ...) keeps its own LICENSE files in place;
                         see the LICENSE/NOTICE files under those directories.
 - terminal/data/dflash2-tuned/ : keeps its own LICENSE file.
+- examples/rainy-store-bench/*threejs.html : two example outputs inline Three.js
+                        (MIT, license header kept in each file).
 
 This repository is a modified fork. It combines the following upstream
 projects; all of them are redistributed here under their own licenses, with
@@ -21,46 +25,75 @@ their copyright notices kept intact.
    License : MIT (see LICENSE) — Halcyon's own patches/docs are MIT as well
    Files   : everything not listed below (engine/, terminal/, tools/, docs/, ...)
    Upstream: https://github.com/simplexai-labs/PolyStrata
-   Base    : commit 5d1dc8a09 (engine/) and commit e61f1179f (terminal/)
-             plus upstream cherry-picks 541b52b54 (engine: pinned_upload.hpp
-             and double-buffered fill_expert_cache) and 461599a9c
-             (terminal: reasoning_loop_recovery="recover" for Qwen4)
+   Base    : commit bdecedb61 (engine/ and terminal/; 2026-12-30, Bundle 8A)
    Notice  : Copyright (c) 2026 Niko1221 and the Strata contributors
              Copyright (c) 2026 VecSzn and the PolyStrata contributors
    Changes : Halcyon adds its own engine/serve patches on top of PolyStrata —
              see PATCHES.md for the file-by-file list of changes.
 
-2. Qwen4-8G-Turbo (engine performance patch)
-   License : Apache License 2.0 (full text at LICENSE-APACHE and
-             third_party/turbo-qwen4-8g/LICENSE-APACHE)
-   File    : third_party/turbo-qwen4-8g/qwen4-sm89.patch
-   Upstream: https://github.com/appergb/Qwen4-8G-Turbo (now appergb/MoE-Turbo)
-             commit 69dbeec (2026-12-22), sha256 d60418a98d4971b9…
+2. MoE-Turbo v1.2.0 (formerly Qwen4-8G-Turbo) — one component remains
+   License : Apache License 2.0 (full text at LICENSE-APACHE)
+   Files   : engine/src/ngram/ple_reader.cpp (the S3-FIFO PLE row cache and
+             its persistence, from MoE-Turbo 69dbeec / v1.2.0)
+   Upstream: https://github.com/appergb/MoE-Turbo
+             tag v1.2.0-turbo (commit 18dcad5ab, 2026-12-26);
+             the S3-FIFO cache and SPLE0001 persistence came from commit
+             69dbeec (2026-12-22), file native/qwen4-sm89.patch
    Notice  : Copyright 2026 Qwen4-8G-Turbo Contributors
-   Changes : the patch is applied inside engine/; the engine sources were
-             further modified by Halcyon (see PATCHES.md). Per Apache-2.0
-             section 4(b), this NOTICE and PATCHES.md state that the files
-             modified by the patch and by Halcyon have been changed.
+   Changes : kept in engine/src/ngram/ple_reader.cpp and adapted to the newer
+             PolyStrata file layout; per Apache-2.0 section 4(b), this NOTICE
+             and PATCHES.md state that the file has been changed.
+   Note    : engine/src/poly/qwen4_gdn_prompt.cu carries a header note
+             crediting Infernix / NInfer (Ian Ranson, Neroued, and contributors)
+             and Basalt under the Apache-2.0 license; that file is part of
+             PolyStrata bdecedb61.
 
 3. Basalt v0.9.0 (conversation-cache helpers)
    License : MIT (see third_party/basalt/LICENSE)
    Files   : engine/src/poly/prefix_anchor.hpp
              engine/src/poly/idle_expiry.hpp
-             engine/src/poly/conv_cache.hpp
+             engine/src/poly/conv_cache.hpp (reference only, not compiled)
              terminal/serve/session_fifo.py
    Upstream: Basalt v0.9.0 source tree (see file headers)
    Notice  : Copyright (c) 2026 Jesús Gulfo
-   Changes : the files are copied verbatim (session_fifo.py verbatim; the three
-             headers with a provenance comment added at the top of each).
-             conv_cache.hpp is not compiled in. The `/v1/session-activity`
-             endpoint and `x-session-affinity` session-id handling in
-             terminal/serve/server.py follow the same design (re-implemented
-             for PolyStrata's server.py).
+   Changes : the files are copied verbatim (the provenance header is added to
+             the headers; session_fifo.py was later extended by Halcyon with
+             arrival-order tickets, a cancel() and an immediate hand-over on
+             task settle). The respell algorithm in prefix_anchor.hpp is
+             Basalt's; Halcyon wrote the orchestration around it
+             (find_respell_impl in conversations.hpp).
 
-4. Pi extension (optional client helper, not part of the engine)
-   File    : extras/pi/session-activity.ts
-   License : same MIT terms as this repository (see LICENSE)
+4. Infernix / NInfer (GDN/QSA kernels, Apache-2.0)
+   License : Apache-2.0
+   Files   : engine/src/poly/qwen4_gdn_prompt.cu, qwen4_qsa_select.cu,
+             qwen4_qsa_tc.cu (credit header inside each file)
+   Upstream: https://github.com/infernix (NInfer); https://github.com/jesdga95/basalt
+   Notice  : Ian Ranson, Neroued, and contributors; Jesús Gulfo
+   Changes : already part of PolyStrata upstream; Halcyon does not modify the
+             credit lines.
 
-The model weights are NOT part of this repository; they are distributed by
-their own authors under their own licenses (Qwen4-35B-A3B model license,
-the ISTA-DASLab GSQ-RCO quantization, etc.). Download them yourself.
+5. PolyStrata DFlash2 tuned drafter (under terminal/data/dflash2-tuned/)
+   License : Apache-2.0 (own LICENSE and NOTICE.md inside that directory)
+   Notice  : Copyright Inco AI
+   Changes : modified by PolyStrata (see its NOTICE.md); Halcyon copies it unchanged.
+
+6. Three.js (MIT) — embedded in two example outputs
+   License : MIT (the license header is kept inside each HTML file)
+   Files   : examples/rainy-store-bench/ud-q2kxl-run1-threejs.html (r128)
+             examples/rainy-store-bench/gsq-iq3xxs-run2-threejs.html (r147)
+   Notice  : Copyright 2010-2021 / 2010-2022 Three.js Authors
+   Changes : none (the model inlined the upstream build into a single HTML file)
+
+7. llama.cpp / Pillow image resize (MIT / HPND)
+   License : MIT (llama.cpp), HPND (Pillow)
+   Files   : engine/src/poly/image_prep.cpp — a port of llama.cpp's
+             tools/mtmd/mtmd-image.cpp (itself adapted from Pillow's Resample.c);
+             the credit is in the file header
+   Notice  : Copyright (c) 2023-2026 The ggml authors; Pillow contributors
+
+8. Vendored third-party code under engine/third_party/
+   Each keeps its own LICENSE file in place (llama.cpp/ggml, xgrammar, zstd,
+   stb, sfnx, gufo, libstrix, ...). See THIRD_PARTY_NOTICES.md for the list.
+
+Model weights are NOT in this repository and follow their own licenses.
+Halcyon's own patches and documentation are MIT (see LICENSE).

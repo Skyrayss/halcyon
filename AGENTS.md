@@ -53,7 +53,10 @@ backend compatible.
 - Every merge from the Strata project drops its desktop app (`app/`) and the web page's Chat (`chats-ui.js`, `chatstore.js`,
   `history.js`, `preview.js`, `math.js`, `math-adapter.js`, `ime.js`, `web/vendor/`) again. `tools/test_dropped_paths.py`
   lists them and fails while one is back (`python tools/check --only py-tools`).
-- Tests: the Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`).
+- Tests: prefer `python tools/check` (reuses a cached venv and runs Python suites in parallel) or
+  `python tools/check --changed` during iteration instead of single-threaded `unittest discover`; for C++ unit edits,
+  use `python tools/cpp-unit <target>` / `python tools/cpp-unit --changed` (or `python tools/check --only cpp-unit`)
+  instead of raw `g++ -O2`. The Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`).
   Setup's own tests run without a GPU or downloads:
   `python terminal/tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
 - **Three layers of Apple Silicon benchmarks** ([docs/M4_QUICK_BENCH.md](docs/M4_QUICK_BENCH.md)). They were made and
@@ -75,8 +78,8 @@ backend compatible.
 The rules are in **[CONTRIBUTING.md](.github/CONTRIBUTING.md)**. Read it before you open an issue or a pull request, and
 follow it whether a person or an agent writes the text. The short version:
 
-- Start every issue and pull request title with its area: `[Engine]`, `[GUI]`, `[TUI]`, `[Benchmark]`, `[Docs]` or
-  `[Other]`, for example `[Engine] fix …`. A check on GitHub fails a pull request whose title has no area.
+- Start every issue and pull request title with its area: `[Engine]`, `[GUI]`, `[TUI]`, `[Benchmark]`, `[Docs]`,
+  `[Other]` or `[Model]`, for example `[Engine] fix …`. A check on GitHub fails a pull request whose title has no area.
 - Search the open and closed issues and pull requests first, and add to a thread that already covers your point.
 - Agree the scope in an issue before a large feature, a refactor or a change to a default.
 - One problem per pull request. Lead with the problem and the result, then the approach, then the validation

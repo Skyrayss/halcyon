@@ -1,5 +1,6 @@
 // src/poly/logits_dump.cpp - streaming sparse Top-K ("STPK" v1), JSONL, and legacy dense .f32 logit dumper.
 #include "engine.hpp"
+#include "poly_env.hpp"
 #include "sparse_logits.hpp"
 
 #include <algorithm>
@@ -75,7 +76,7 @@ const char* const kUsage =
 
 void set_env_var(const std::string& key, const std::string& val, bool overwrite) {
 #ifdef _WIN32
-    if (!overwrite && std::getenv(key.c_str()) != nullptr) return;
+    if (!overwrite && strata::poly::env::env_str(key.c_str()) != nullptr) return;
     if (_putenv_s(key.c_str(), val.c_str()) != 0)
         throw std::runtime_error("failed to set env var " + key);
 #else
@@ -209,7 +210,7 @@ std::string resolve_out_file(const std::string& out_arg, const std::string& defa
 
 int main(int argc, char** argv) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    if (!std::getenv("STRATA_SLOTS_WARP")) set_env_var("STRATA_SLOTS_WARP", "1", false);
+    if (!strata::poly::env::env_str("STRATA_SLOTS_WARP")) set_env_var("STRATA_SLOTS_WARP", "1", false);
 #endif
     try {
         if (argc < 2) throw std::runtime_error(kUsage);
@@ -266,11 +267,12 @@ int main(int argc, char** argv) {
                 else if (f == "fp8") o.kv_format = strata::poly::KvFmt::kFp8;
                 else if (f == "q8_0") o.kv_format = strata::poly::KvFmt::kQ8_0;
                 else if (f == "q4_0") o.kv_format = strata::poly::KvFmt::kQ4_0;
+                else if (f == "k8v4") o.kv_format = strata::poly::KvFmt::kK8V4;
                 else if (f == "nvfp4" || f == "fp4") o.kv_format = strata::poly::KvFmt::kNvfp4;
                 else if (f == "int8") o.kv_format = strata::poly::KvFmt::kInt8;
                 else if (f == "int8k") o.kv_format = strata::poly::KvFmt::kInt8K;
                 else if (f == "auto") o.kv_format = strata::poly::KvFmt::kAuto;
-                else throw std::runtime_error("--kv must be fp16, fp8, q8_0, q4_0, nvfp4, int8, int8k, or auto");
+                else throw std::runtime_error("--kv must be fp16, fp8, q8_0, q4_0, k8v4, nvfp4, int8, int8k, or auto");
             }
             else if (a == "--tail-skip") o.tail_skip = number(a, val(), 0);
             else if (a == "--skip-weight") o.skip_weight = real_num(a, val(), 0.f, 1.f);
@@ -338,8 +340,8 @@ int main(int argc, char** argv) {
                                      std::to_string(prompt.size()) + ")");
 
         if (gpu_experts >= 0) set_env_var("STRATA_GPU_EXPERTS", std::to_string(gpu_experts), true);
-        if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);
-        if (const char* v = std::getenv("STRATA_DEFER_RANK"); v && *v) {
+        if (const char* v = strata::poly::env::env_str("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);
+        if (const char* v = strata::poly::env::env_nonempty_str("STRATA_DEFER_RANK")) {
             const std::string s(v);
             o.defer_rank = (s == "off" || s == "none") ? -1 : std::atoi(v);
         }

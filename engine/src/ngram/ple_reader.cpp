@@ -1,4 +1,11 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
+//
+// Modified by Halcyon: the scan-resistant S3-FIFO row cache and the SPLE0001 cache-file
+// persistence were adapted from MoE-Turbo (formerly Qwen4-8G-Turbo) commit 69dbeec,
+// Copyright 2026 Qwen4-8G-Turbo Contributors, licensed under the Apache License 2.0
+// (full text in LICENSE-APACHE at the repository root; see also NOTICE and
+// THIRD_PARTY_NOTICES.md). Per Apache-2.0 section 4(b) this file states that it was
+// changed: the cache was fitted to the newer PolyStrata ple_reader layout.
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
@@ -503,12 +510,12 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
-    impl_->max_inflight = max_inflight;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
+    impl_->max_inflight = max_inflight;
     impl_->cache.init(cache_rows, row_bytes);
     impl_->cache_loaded_used = 0;
     impl_->cache_persist_path.clear();
@@ -605,6 +612,7 @@ void PleReader::close() {
     m.delayed.clear();
     m.inflight.clear();
     m.free_slots.clear();
+    m.max_inflight = 0;
     if (!m.cache_persist_path.empty() && m.cache.cap > 0 && m.cache.used > m.cache_loaded_used) {
         const std::string tmp = m.cache_persist_path + ".tmp";
         std::error_code ec;

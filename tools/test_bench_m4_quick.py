@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import http.server
 import io
 import json
@@ -13,8 +14,9 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -464,6 +466,143 @@ class TestParsersAndTelemetry(unittest.TestCase):
         self.assertIsNone(bench.swap_delta(None, 100.0))
         self.assertEqual(bench.swap_delta(100.0, 75.5), -24.5)
 
+    def test_win32_pagefile_pages_to_mib(self):
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(0, 4096), 0.0)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(256, 4096), 1.0)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(131072, 4096), 512.0)
+        # > 4 GiB total in-use pagefile (exercises 64-bit math)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(1310720, 4096), 5120.0)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(-10, 4096), 0.0)
+        self.assertEqual(bench._win32_pagefile_pages_to_mib(100, 0), 0.0)
+
+    def test_get_swap_used_mib_win32_dispatch(self):
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench, "_get_win32_swap_used_mib", return_value=768.25) as mocked,
+        ):
+            self.assertEqual(bench.get_swap_used_mib(), 768.25)
+            mocked.assert_called_once_with()
+
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench, "_get_win32_swap_used_mib", return_value=None) as mocked_none,
+        ):
+            self.assertIsNone(bench.get_swap_used_mib())
+            mocked_none.assert_called_once_with()
+
+    def test_get_win32_swap_used_mib_mocked_enum_page_files(self):
+        seen_cb_sig: list[tuple] = []
+
+        def fake_winfunctype(*sig):
+            seen_cb_sig.append(sig)
+            return lambda fn: fn
+
+        def make_get_system_info(page_size: int):
+            def _get_system_info(info_ref):
+                info_ref._obj.dwPageSize = page_size
+
+            return _get_system_info
+
+        # Case 1: multi-pagefile sum via kernel32.K32EnumPageFilesW (plus NULL info_ptr guard)
+        def fake_enum_multi(cb, ctx):
+            info1 = bench._Win32EnumPageFileInfo(
+                cb=ctypes.sizeof(bench._Win32EnumPageFileInfo),
+                TotalSize=65536,
+                TotalInUse=16384,
+                PeakUsage=32768,
+            )
+            info2 = bench._Win32EnumPageFileInfo(
+                cb=ctypes.sizeof(bench._Win32EnumPageFileInfo),
+                TotalSize=65536,
+                TotalInUse=8192,
+                PeakUsage=16384,
+            )
+            self.assertEqual(cb(ctx, ctypes.pointer(info1), "C:\\pagefile.sys"), 1)
+            self.assertEqual(cb(ctx, ctypes.POINTER(bench._Win32EnumPageFileInfo)(), "C:\\null.sys"), 1)
+            self.assertEqual(cb(ctx, ctypes.pointer(info2), "D:\\pagefile.sys"), 1)
+            return 1
+
+        get_sys = make_get_system_info(4096)
+        fake_k32 = types.SimpleNamespace(
+            GetSystemInfo=get_sys,
+            K32EnumPageFilesW=fake_enum_multi,
+        )
+        fake_windll = types.SimpleNamespace(kernel32=fake_k32)
+
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", fake_windll, create=True),
+            mock.patch.object(bench.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+        ):
+            got = bench.get_swap_used_mib()
+            first_cb_type = fake_enum_multi.argtypes[0]
+            got_again = bench.get_swap_used_mib()
+        self.assertAlmostEqual(got, 96.0)
+        self.assertAlmostEqual(got_again, 96.0)
+        self.assertEqual(len(seen_cb_sig), 1)
+        self.assertIs(fake_enum_multi.argtypes[0], first_cb_type)
+        self.assertEqual(get_sys.argtypes, [ctypes.POINTER(bench._Win32SystemInfo)])
+        self.assertIsNone(get_sys.restype)
+        self.assertEqual(fake_enum_multi.restype, ctypes.c_int)
+        self.assertEqual(fake_enum_multi.argtypes[1], ctypes.c_void_p)
+        self.assertEqual(
+            seen_cb_sig[-1],
+            (ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(bench._Win32EnumPageFileInfo), ctypes.c_wchar_p),
+        )
+
+        # Case 2: fallback to psapi.EnumPageFilesW when K32EnumPageFilesW is absent (0 pagefiles -> 0.0)
+        def fake_enum_zero(cb, ctx):
+            return 1
+
+        fake_windll_psapi = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(GetSystemInfo=make_get_system_info(4096)),
+            psapi=types.SimpleNamespace(EnumPageFilesW=fake_enum_zero),
+        )
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", fake_windll_psapi, create=True),
+            mock.patch.object(bench.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+        ):
+            self.assertEqual(bench.get_swap_used_mib(), 0.0)
+
+        # Case 3: EnumPageFilesW failure returning 0 -> None
+        def fake_enum_fail(cb, ctx):
+            return 0
+
+        fake_windll_fail = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(
+                GetSystemInfo=make_get_system_info(4096),
+                K32EnumPageFilesW=fake_enum_fail,
+            )
+        )
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", fake_windll_fail, create=True),
+            mock.patch.object(bench.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+        ):
+            self.assertIsNone(bench.get_swap_used_mib())
+
+        # Case 4: invalid page_size <= 0 -> None
+        fake_windll_bad_page = types.SimpleNamespace(
+            kernel32=types.SimpleNamespace(
+                GetSystemInfo=make_get_system_info(0),
+                K32EnumPageFilesW=fake_enum_multi,
+            )
+        )
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", fake_windll_bad_page, create=True),
+            mock.patch.object(bench.ctypes, "WINFUNCTYPE", fake_winfunctype, create=True),
+        ):
+            self.assertIsNone(bench.get_swap_used_mib())
+
+        # Case 5: missing windll -> None
+        with (
+            mock.patch.object(bench.sys, "platform", "win32"),
+            mock.patch.object(bench.ctypes, "windll", None, create=True),
+        ):
+            self.assertIsNone(bench.get_swap_used_mib())
+
     def test_strip_thinking(self):
         self.assertEqual(bench.strip_thinking("<think>step 1\nstep 2</think>FINAL_ANSWER: 42"), "FINAL_ANSWER: 42")
         self.assertEqual(bench.strip_thinking("plain answer"), "plain answer")
@@ -831,7 +970,61 @@ class TestQualityGraders(unittest.TestCase):
         self.assertEqual(args.quality_longctx_tokens, 8000)
 
 
+class TestConcurrentTiming(unittest.TestCase):
+    def run_timed_turns(self, first_delay):
+        # Each concurrent reader advances its own clock as it receives two SSE chunks.
+        class Clock(threading.local):
+            now = 0.0
+
+            def monotonic(self):
+                return self.now
+
+        clock = Clock()
+        delays = (first_delay, 0.250, 0.375, 0.500)
+
+        def chunks(delay):
+            clock.now += delay
+            yield b'data: {"choices":[{"delta":{"content":"first"}}]}\n'
+            clock.now += 0.250
+            yield b'data: {"choices":[{"delta":{"content":"last"}}]}\n'
+            yield b'data: [DONE]\n'
+
+        @contextmanager
+        def response(request, timeout):
+            prompt = json.loads(request.data)["messages"][-1]["content"]
+            turn = re.search(r"stream=stream_[a-z] \| turn=(\d+)", prompt)
+            yield chunks(delays[int(turn[1]) - 1] if turn else 0.0)  # Prefix priming has no turn number.
+
+        with mock.patch.object(bench, "time", clock), mock.patch.object(bench.urllib.request, "urlopen", response), \
+                mock.patch.object(bench, "get_swap_used_mib", return_value=None):
+            return bench.run_suite_concurrent(
+                "http://localhost", "mock", None, bench.EngineLogCursor(None), timeout_s=30,
+                shared_prefix_tokens=300, concurrency=2, concurrent_turns=4, concurrent_turn_tokens=100,
+            )
+
+    def test_concurrent_ttft_drift_and_decode_window(self):
+        res = self.run_timed_turns(0.125)
+        self.assertEqual([t["ttft_ms"] for t in res["turns"]], [125, 250, 375, 500])
+        self.assertEqual(res["ttft_drift_ratio"], 4.0)
+        self.assertEqual(res["turns"][3]["agg_decode_window_s"], 0.25)
+        self.assertEqual(res["turns"][3]["agg_decode_tps"], 12.0)
+        self.assertEqual(res["turns"][3]["agg_tps"], 5.33)
+        self.assertGreater(res["agg_decode_tps"], res["mean_agg_tps"])
+
+    def test_zero_initial_ttft_has_no_drift_ratio(self):
+        res = self.run_timed_turns(0.0)
+        self.assertEqual(res["turns"][0]["ttft_ms"], 0.0)
+        self.assertEqual(res["turns"][-1]["ttft_ms"], 500.0)
+        self.assertIsNone(res["ttft_drift_ratio"])
+
+
 class TestMockServerEndToEnd(unittest.TestCase):
+    def assert_reported_drift(self, suite):
+        first = suite["turns"][0]["ttft_ms"]
+        last = suite["turns"][-1]["ttft_ms"]
+        self.assertGreaterEqual(first, 0)
+        self.assertEqual(suite["ttft_drift_ratio"], round(last / first, 3) if first else None)
+
     def test_full_attach_mode_all_four_suites_save_and_compare(self):
         with tempfile.TemporaryDirectory() as td:
             eng_log = Path(td) / "engine.log"
@@ -876,7 +1069,7 @@ class TestMockServerEndToEnd(unittest.TestCase):
             self.assertGreater(cc["mean_agg_tps"], 0)
             self.assertGreater(cc["final_turn_agg_tps"], 0)
             self.assertGreater(cc["agg_decode_tps"], 0)
-            self.assertIsNotNone(cc["ttft_drift_ratio"])
+            self.assert_reported_drift(cc)
             self.assertEqual([t["max_tokens"] for t in cc["turns"]], [128, 128, 128, 256])
             self.assertIn("[progress]", summary_text)
             self.assertIn("agg_decode=", summary_text)
@@ -965,12 +1158,10 @@ class TestMockServerEndToEnd(unittest.TestCase):
 
             self.assertTrue(res["cow_isolation_pass"])
             self.assertEqual(len(res["turns"]), 4)
-            # TTFT drift must reflect Turn 4 >> Turn 1 prefill growth
-            self.assertGreater(res["ttft_drift_ratio"], 2.0)
-            self.assertGreater(res["turns"][3]["ttft_ms"], res["turns"][0]["ttft_ms"])
-            # Pure decode aggregate (excluding prefill TTFT) must exceed wall aggregate on prefill-heavy Turn 4
-            self.assertGreater(res["turns"][3]["agg_decode_tps"], res["turns"][3]["agg_tps"])
-            self.assertGreater(res["agg_decode_tps"], res["mean_agg_tps"])
+            # Real HTTP timings include scheduling jitter. TestConcurrentTiming controls the exact delays.
+            self.assert_reported_drift(res)
+            self.assertGreater(res["turns"][3]["ttft_ms"], 0)
+            self.assertGreater(res["turns"][3]["agg_decode_tps"], 0)
             # Exact per-turn swap trajectory & Turn1->Turn4 swap_drift_mib
             self.assertEqual([t["swap_mib"] for t in res["turns"]], [1030.0, 1065.0, 1120.0, 1190.0])
             self.assertEqual(res["swap_before_turn_1_mib"], 1010.0)

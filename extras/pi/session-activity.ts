@@ -8,7 +8,7 @@
  *   agent_settled  → active=false（含手动停止 event.aborted）→ 60 s 缩短让位窗口开始计时
  *   session_shutdown → active=false
  *
- * 只对本地 provider 发：qwen4-local → :8080，qwen4-turbo → :8081（按 models.json 的 baseUrl 判断）。
+ * 只对本地 provider 发：qwen4-local → :8080，halcyon（兼容旧名 qwen4-turbo）→ :8081（按 models.json 的 baseUrl 判断）。
  * key 从 ~/pi-agent-linux/models.json 对应 provider 的 apiKey 读。
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -35,8 +35,8 @@ function targetFor(ctx: any): Target | null {
 		const k = String(providers?.["qwen4-local"]?.apiKey ?? "");
 		return { base: "http://127.0.0.1:8080", key: k };
 	}
-	if (p === "qwen4-turbo" || u.includes(":8081")) {
-		const k = String(providers?.["qwen4-turbo"]?.apiKey ?? "");
+	if (p === "halcyon" || p === "qwen4-turbo" || u.includes(":8081")) {
+		const k = String(providers?.["halcyon"]?.apiKey ?? providers?.["qwen4-turbo"]?.apiKey ?? "");
 		return { base: "http://127.0.0.1:8081", key: k };
 	}
 	return null;

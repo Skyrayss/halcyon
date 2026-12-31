@@ -173,6 +173,13 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
+LOOP_TOKEN_MIN_PERIOD = 2        # minimum primitive suffix token-ID period reported in opt-in "wrap" mode
+LOOP_TOKEN_MAX_PERIOD = 256      # maximum suffix token-ID period checked in opt-in "wrap" mode
+LOOP_TOKEN_MIN_CYCLES = 3        # require >= 3 consecutive exact cycles before wrapping
+LOOP_TOKEN_MIN_SPAN = 96         # minimum total repeating suffix span (tokens) for short periods
+LOOP_TOKEN_KEEP = LOOP_TOKEN_MAX_PERIOD * LOOP_TOKEN_MIN_CYCLES
+
+
 DEGENERATE_ORPHAN_TAG_LIMIT = 8     # consecutive orphan/malformed structural tags in answering/tool-call phase
 DEGENERATE_LOOP_WINDOW = 128        # minimum repeating token span for short periods (p <= 42)
 DEGENERATE_LOOP_MAX_PERIOD = 128    # max repeating period (covers 68..78-tok 3-bit prose+tag loops)
@@ -345,11 +352,17 @@ class DegenerateLoopGuard:
         return None
 
 
+_CJK_CHARS = r"\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af"
+_CJK_CHAR_RE = re.compile(rf"[{_CJK_CHARS}]")
+_LOOP_UNIT_RE = re.compile(rf"[{_CJK_CHARS}]|[^\W{_CJK_CHARS}]+|[^\w\s]")
+_LOOP_NUMERIC_PUNCT_ONLY_RE = re.compile(r"[\s0-9.,;:|_\-+*/=(){}\[\]<>`\"'#\\]+")
+
 _HESITATION_FENCE_RE = re.compile(r"`{3,}|~{3,}")
 _HESITATION_NON_PROSE_RE = re.compile(
-    r'[{}\[\]=<>|;:/\\`()"#$]|^[-*+•](?:\s|$)|^\d+[.)]|^(?:true|false|null|none),?$', re.IGNORECASE
+    r'[{}\[\]=<>|;:/\\`()"#$]|^[-*+•](?:\s|$)|^\d+[.)、]|^第\s*\d+\s*[步条项点]|^(?:true|false|null|none),?$',
+    re.IGNORECASE,
 )
-_HESITATION_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
+_HESITATION_WORD_RE = re.compile(rf"[{_CJK_CHARS}]|[^\W_{_CJK_CHARS}]+(?:'[^\W_{_CJK_CHARS}]+)*")
 
 
 def reasoning_hesitation_score(text: str) -> float:
@@ -385,7 +398,8 @@ def reasoning_hesitation_score(text: str) -> float:
         if len(line) > 56 or _HESITATION_NON_PROSE_RE.search(line) or not any(c.isalpha() for c in line):
             continue
         words = tuple(_HESITATION_WORD_RE.findall(line.casefold().replace("’", "'")))
-        if 1 <= len(words) <= 9:
+        max_units = 24 if _CJK_CHAR_RE.search(line) else 9
+        if 1 <= len(words) <= max_units:
             prose.append(words)
     if len(prose) < window_lines - 1:
         return 0.0
@@ -413,7 +427,7 @@ def reasoning_repeat_coverage(text):
     tail = text[-LOOP_TAIL_CHARS:].lower()
     if len(tail) == LOOP_TAIL_CHARS and any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
         return 1.0
-    words = re.findall(r"\w+|[^\w\s]", text.lower())[-LOOP_HISTORY_WORDS:]
+    words = _LOOP_UNIT_RE.findall(text.lower())[-LOOP_HISTORY_WORDS:]
     width, window = 12, 2000
     if len(words) < window:
         return 0.0
@@ -425,6 +439,40 @@ def reasoning_repeat_coverage(text):
         if counts[grams[i]] >= 3:
             covered.update(range(i, i + width))
     return len(covered) / (len(words) - start)
+
+
+def reasoning_token_loop_period(ids: list[int], tok) -> int | None:
+    """Detect exact primitive suffix token-ID periodicity in <think> (period 2..256, >= 3 cycles, >= 96 tokens).
+
+    Language-agnostic complement to word and hesitation heuristics. Stops on the smallest (primitive)
+    matching suffix period so single-token runs (handled by repeat_stop_tokens), whitespace, punctuation,
+    markdown separators, pure-numeric/matrix blocks, and trivial short symbols never slip through via
+    multiples (2p, 3p, ...)."""
+    n_ids = len(ids)
+    if n_ids < LOOP_TOKEN_MIN_SPAN:
+        return None
+    last_tok = ids[-1]
+    max_p = min(LOOP_TOKEN_MAX_PERIOD, n_ids // LOOP_TOKEN_MIN_CYCLES)
+    for p in range(1, max_p + 1):
+        if ids[-1 - p] != last_tok or ids[-1 - 2 * p] != last_tok:
+            continue
+        span = p * LOOP_TOKEN_MIN_CYCLES
+        if span < LOOP_TOKEN_MIN_SPAN:
+            span = LOOP_TOKEN_MIN_SPAN
+        if n_ids < span:
+            continue
+        start = n_ids - span
+        if ids[start + p:] == ids[start:n_ids - p]:
+            if p < LOOP_TOKEN_MIN_PERIOD:
+                return None
+            unit = tok.decode(ids[-p:])
+            if (not unit.strip()
+                    or _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit)
+                    or _LOOP_NUMERIC_PUNCT_ONLY_RE.fullmatch(unit)
+                    or sum(1 for c in unit if c.isalnum()) < 4):
+                return None
+            return p
+    return None
 
 
 _IM_START = "<|im_start|>"
@@ -591,6 +639,17 @@ def focused_recovery_prompt(tok, ids, generated):
                                 new = _encode_plain_safe(tok, pre + _QWEN4_LOW_EFFORT + suf)
                                 if new is not None:
                                     return ids[:start_idx] + new + ids[end_idx:] + list(generated)
+                    # Also handle tokenizers where `.\n\n` (or `.\n`) is a single merged BPE token after `xhigh`/`high`:
+                    # match without the trailing `.` so the merged boundary token stays intact (#10159).
+                    old_no_dot = _encode_plain_safe(tok, pre + body[:-1])
+                    if old_no_dot:
+                        end_no_dot = start_idx + len(old_no_dot)
+                        if head[start_idx:end_no_dot] == old_no_dot and end_no_dot < len(head):
+                            next_piece = tok.decode(head[end_no_dot:end_no_dot + 1])
+                            if next_piece == "." or next_piece.startswith(".\n"):
+                                new_no_dot = _encode_plain_safe(tok, pre + _QWEN4_LOW_EFFORT[:-1])
+                                if new_no_dot is not None:
+                                    return ids[:start_idx] + new_no_dot + ids[end_no_dot:] + list(generated)
     return None
 
 
@@ -691,6 +750,27 @@ COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
 COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
 
 
+# Shared-prefix suffix coalescing (opt-in STRATA_COALESCE_SHARED_PREFIX=1): followers sharing >= 1024 prefix tokens
+# with the leader are budgeted against COALESCE_TOKENS by uncached suffix length instead of full prompt length.
+COALESCE_SHARED_PREFIX_MIN_LCP = 1024
+
+
+def _nonneg_int_env(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+# Non-preemptive wave-capped shared-prefix coalescing (STRATA_COALESCE_WAVE_SIZE): 0 = disabled (unchanged);
+# >= 2 caps each shared-prefix coalesce wave to at most N requests (leader + N-1 followers) when the engine
+# advertises co_wave=1 and shared-prefix coalescing is enabled, emitting co_wait=1 / bounded no_preempt=1 across waves.
+COALESCE_WAVE_SIZE = _nonneg_int_env("STRATA_COALESCE_WAVE_SIZE", 0)
+
+
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 
 
@@ -709,3 +789,23 @@ def engine_frozen(base: tuple[float, ...], now: tuple[float, ...]) -> bool:
     if len(base) >= 3 and len(now) >= 3 and (now[2] - base[2]) > STALL_FAULTS_EPS:
         return False
     return True
+
+
+_SERVER_PY = (Path(__file__).resolve().parents[1] / "server.py").resolve()
+
+
+def _srv():
+    """Return the active `serve.server` module (including `__main__` when `server.py` is run directly)."""
+    mod = sys.modules.get("serve.server")
+    if mod is not None:
+        return mod
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None) if main_mod is not None else None
+    if main_file:
+        try:
+            if Path(main_file).resolve() == _SERVER_PY:
+                return main_mod
+        except (OSError, TypeError, ValueError):
+            pass
+    from serve import server as mod
+    return mod

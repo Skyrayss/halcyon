@@ -13,9 +13,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace strata::poly;
@@ -1029,6 +1031,7 @@ void test_qsa_external_scores_async_multilayer() {
         float *d_qsa = nullptr, *d_out = nullptr;
         check_cuda(cudaMalloc(&d_qsa, h_qsa.size() * sizeof(float)), "t9a1 dqsa");
         check_cuda(cudaMalloc(&d_out, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t9a1 dout");
+        check_cuda(cudaMemset(d_out, 0, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t9a1 zero dout");
         check_cuda(cudaMemcpy(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), cudaMemcpyHostToDevice), "t9a1 h2d");
         basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, out_stride, 4, Hk, st);
         check_cuda(cudaStreamSynchronize(st), "t9a1 sync");
@@ -1059,6 +1062,7 @@ void test_qsa_external_scores_async_multilayer() {
         float *d_qsa = nullptr, *d_out = nullptr;
         check_cuda(cudaMalloc(&d_qsa, h_qsa.size() * sizeof(float)), "t9a2 dqsa");
         check_cuda(cudaMalloc(&d_out, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t9a2 dout");
+        check_cuda(cudaMemset(d_out, 0, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t9a2 zero dout");
         check_cuda(cudaMemcpy(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), cudaMemcpyHostToDevice), "t9a2 h2d");
         basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, out_stride, 1, Hk, st);
         check_cuda(cudaStreamSynchronize(st), "t9a2 sync");
@@ -1151,6 +1155,7 @@ void test_qsa_external_scores_async_multilayer() {
             float* d_shared_scores = nullptr;
             check_cuda(cudaMalloc(&d_qsa_all, h_qsa_all.size() * sizeof(float)), "t9b dqsa_all");
             check_cuda(cudaMalloc(&d_shared_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "t9b dshared");
+            check_cuda(cudaMemset(d_shared_scores, 0, static_cast<size_t>(Hk) * M * sizeof(float)), "t9b zero dshared");
             check_cuda(cudaMemcpy(d_qsa_all, h_qsa_all.data(), h_qsa_all.size() * sizeof(float),
                                   cudaMemcpyHostToDevice), "t9b qsa h2d");
 
@@ -3601,6 +3606,806 @@ void test_q8_hot_qsa_external_scores(BasinIndexMode idx_mode, BasinHostQuant hq_
     cudaFree(d_k);
 }
 
+// ---- Test 24: seq_len_back anchor isolation (batch-MTP overlap across block & resident boundaries) ----
+void test_seq_len_back_anchor_isolation(BasinIndexMode idx_mode, BasinHostQuant hq_mode, BasinHotQuant hot_mode) {
+    std::printf("Test 24: seq_len_back anchor isolation (idx=%s, host=%s, hot=%s)...\n",
+                basinkv_index_mode_name(idx_mode), basinkv_host_quant_name(hq_mode),
+                basinkv_hot_quant_name(hot_mode));
+    BasinKvConfig cfg;
+    cfg.n_layers = 2;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 256;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 10;
+    cfg.local_blocks = 4; // W=16, resident=256
+    cfg.max_seq_len = 512;
+    cfg.transfer_cap = 2;
+    cfg.index_mode = idx_mode;
+    cfg.host_quant = hq_mode;
+    cfg.hot_quant = hot_mode;
+    cfg.external_scores = true;
+
+    const int32_t L = cfg.n_layers, Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const int32_t B = cfg.block_size, M = cfg.max_blocks(), W = cfg.resident_blocks();
+    const size_t kv_stride = static_cast<size_t>(Hk) * static_cast<size_t>(D);
+    const size_t hq_stride = static_cast<size_t>(Hq) * static_cast<size_t>(D);
+    const int32_t prefill_n = 287; // 17*16 + 15: anchor t=0 at 287, speculative guess t=1 at 288 rotates block 14 out!
+    const int32_t total_toks = 290;
+    const int32_t rotated_blk = 14; // evicted from ring by pos=288; MUST be excluded when seq_len_back=1!
+    const int32_t cold_needle_blk = 5;
+
+    std::mt19937 rng(2400 + static_cast<int>(idx_mode) * 17 + static_cast<int>(hq_mode) * 7 + static_cast<int>(hot_mode));
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> h_k(static_cast<size_t>(total_toks) * kv_stride);
+    std::vector<float> h_v(static_cast<size_t>(total_toks) * kv_stride);
+    std::vector<float> h_q(hq_stride, 0.0f);
+    for (float& x : h_k) x = nd(rng);
+    for (float& x : h_v) x = nd(rng);
+    // Unit query direction + strong keys in rotated_blk (strongest!) and cold_needle_blk (second strongest).
+    for (int32_t h = 0; h < Hq; ++h) h_q[static_cast<size_t>(h) * D + 0] = 4.0f;
+    for (int32_t t = 0; t < B; ++t) {
+        for (int32_t h = 0; h < Hk; ++h) {
+            h_k[(static_cast<size_t>(rotated_blk * B + t) * Hk + h) * D + 0] = 12.0f;
+            h_k[(static_cast<size_t>(cold_needle_blk * B + t) * Hk + h) * D + 0] = 6.0f;
+        }
+    }
+
+    cudaStream_t st = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "t24 stream");
+    float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_score = nullptr;
+    float *d_out_ref = nullptr, *d_out_g = nullptr, *d_out_e = nullptr;
+    long long *d_pos0 = nullptr, *d_pos1 = nullptr;
+    check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t24 dk");
+    check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t24 dv");
+    check_cuda(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "t24 dq");
+    check_cuda(cudaMalloc(&d_score, static_cast<size_t>(Hq) * static_cast<size_t>(cfg.max_seq_len) * sizeof(float)), "t24 score");
+    check_cuda(cudaMalloc(&d_out_ref, hq_stride * sizeof(float)), "t24 oref");
+    check_cuda(cudaMalloc(&d_out_g, hq_stride * sizeof(float)), "t24 og");
+    check_cuda(cudaMalloc(&d_out_e, hq_stride * sizeof(float)), "t24 oe");
+    check_cuda(cudaMalloc(&d_pos0, sizeof(long long)), "t24 p0");
+    check_cuda(cudaMalloc(&d_pos1, sizeof(long long)), "t24 p1");
+    check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t24 h2d k");
+    check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t24 h2d v");
+    check_cuda(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "t24 h2d q");
+
+    // Part A: Block boundary pos=287 (anchor) + pos=288 (rejected guess rotating block 14 out of ring).
+    BasinKvPool ref, graph_pool, eager_pool;
+    ref.init(cfg);
+    graph_pool.init(cfg);
+    eager_pool.init(cfg);
+    for (int32_t l = 0; l < L; ++l) {
+        ref.append_prefill_chunk_f32(l, d_k, d_v, 0, prefill_n, st);
+        graph_pool.append_prefill_chunk_f32(l, d_k, d_v, 0, prefill_n, st);
+        eager_pool.append_prefill_chunk_f32(l, d_k, d_v, 0, prefill_n, st);
+    }
+    check_cuda(cudaStreamSynchronize(st), "t24 prefill sync");
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const bool is_q8 = cfg.hot_is_q8();
+    const long long p0 = prefill_n, p1 = prefill_n + 1;
+    check_cuda(cudaMemcpyAsync(d_pos0, &p0, sizeof(long long), cudaMemcpyHostToDevice, st), "t24 p0 h2d");
+    check_cuda(cudaMemcpyAsync(d_pos1, &p1, sizeof(long long), cudaMemcpyHostToDevice, st), "t24 p1 h2d");
+
+    // Reference: anchor-only (pos=287) + lookahead(q_0)
+    for (int32_t l = 0; l < L; ++l) {
+        ref.append_decode_token_f32(l, d_k + static_cast<size_t>(p0) * kv_stride,
+                                    d_v + static_cast<size_t>(p0) * kv_stride, static_cast<int32_t>(p0), st);
+        ref.submit_lookahead_f32(l, d_q, st);
+    }
+
+    // Graph capture: attend t=0 & t=1 FIRST, then anchor-only lookahead with seq_len_back=1 and NO mid-layer join!
+    if (graph_pool.is_using_uva()) {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        graph_pool.join_all_pending(st);
+        check_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "t24 begin capture");
+        for (int32_t l = 0; l < L; ++l) {
+            const Kvq8 kq = is_q8 ? Kvq8{graph_pool.hot_k_q8(l), graph_pool.hot_k_scale(l), kv_stride} : Kvq8{};
+            const Kvq8 vq = is_q8 ? Kvq8{graph_pool.hot_v_q8(l), graph_pool.hot_v_scale(l), kv_stride} : Kvq8{};
+            uint16_t* hk = is_q8 ? nullptr : graph_pool.hot_k(l);
+            uint16_t* hv = is_q8 ? nullptr : graph_pool.hot_v(l);
+            graph_pool.append_decode_token_graph_f32(l, d_k + static_cast<size_t>(p0) * kv_stride,
+                                                     d_v + static_cast<size_t>(p0) * kv_stride, d_pos0, st);
+            attend(d_q, hk, hv, p0, 1, d_score, 1, d_out_g, D, Hq, Hk, scale, st, 0, 0, false,
+                   graph_pool.d_eff_pos(l), cfg.resident_tokens(), 0, kq, vq);
+            graph_pool.append_decode_token_graph_f32(l, d_k + static_cast<size_t>(p1) * kv_stride,
+                                                     d_v + static_cast<size_t>(p1) * kv_stride, d_pos1, st);
+            attend(d_q, hk, hv, p1, 1, d_score, 1, d_out_g, D, Hq, Hk, scale, st, 0, 0, false,
+                   graph_pool.d_eff_pos(l), cfg.resident_tokens(), 0, kq, vq);
+            graph_pool.submit_lookahead_graph_f32(l, d_q, st, -1, /*seq_len_back=*/1);
+        }
+        graph_pool.join_bg_in_capture(st);
+        check_cuda(cudaStreamEndCapture(st, &graph), "t24 end capture");
+        check_cuda(cudaGraphInstantiateWithFlags(&exec, graph, 0), "t24 instantiate");
+        cudaGraphDestroy(graph);
+        graph_pool.mark_device_state_dirty();
+        check_cuda(cudaGraphLaunch(exec, st), "t24 launch");
+        cudaGraphExecDestroy(exec);
+    }
+
+    // Eager: append t=0 & t=1, then submit_lookahead_f32(..., seq_len_back=1)
+    for (int32_t l = 0; l < L; ++l) {
+        eager_pool.append_decode_token_f32(l, d_k + static_cast<size_t>(p0) * kv_stride,
+                                           d_v + static_cast<size_t>(p0) * kv_stride, static_cast<int32_t>(p0), st);
+        eager_pool.append_decode_token_f32(l, d_k + static_cast<size_t>(p1) * kv_stride,
+                                           d_v + static_cast<size_t>(p1) * kv_stride, static_cast<int32_t>(p1), st);
+        eager_pool.submit_lookahead_f32(l, d_q, st, -1, /*seq_len_back=*/1);
+    }
+    check_cuda(cudaStreamSynchronize(st), "t24 post-step sync");
+
+    // Before rollback: verify rotated_blk (14) was NOT admitted into sparse slots despite highest key score!
+    for (int32_t l = 0; l < L; ++l) {
+        std::vector<int32_t> eg2c, ec2g, gg2c, gc2g;
+        eager_pool.read_page_tables(l, eg2c, ec2g, st);
+        if (graph_pool.is_using_uva()) graph_pool.read_page_tables(l, gg2c, gc2g, st);
+        for (int32_t h = 0; h < Hk; ++h) {
+            expect_true(ec2g[static_cast<size_t>(h) * M + rotated_blk] == -1,
+                        "t24 eager seq_len_back=1 excludes rotated block 14");
+            if (graph_pool.is_using_uva()) {
+                expect_true(gc2g[static_cast<size_t>(h) * M + rotated_blk] == -1,
+                            "t24 graph seq_len_back=1 excludes rotated block 14");
+            }
+        }
+        // Rollback rejected guess t=1 -> truncate back to 288 and verify 100% parity with anchor-only ref!
+        eager_pool.truncate_layer(l, prefill_n + 1, st);
+        if (graph_pool.is_using_uva()) graph_pool.truncate_layer(l, prefill_n + 1, st);
+    }
+    check_cuda(cudaStreamSynchronize(st), "t24 rollback sync");
+
+    std::vector<float> o_ref(hq_stride), o_g(hq_stride), o_e(hq_stride);
+    for (int32_t l = 0; l < L; ++l) {
+        std::vector<int32_t> rg2c, rc2g, eg2c, ec2g, gg2c, gc2g;
+        ref.read_page_tables(l, rg2c, rc2g, st);
+        eager_pool.read_page_tables(l, eg2c, ec2g, st);
+        expect_true(eg2c == rg2c && ec2g == rc2g, "t24 eager rollback page tables match anchor-only ref");
+        expect_true(eager_pool.read_admitted_count(l, st) == ref.read_admitted_count(l, st),
+                    "t24 eager admitted_count matches anchor-only ref");
+        if (graph_pool.is_using_uva()) {
+            graph_pool.read_page_tables(l, gg2c, gc2g, st);
+            expect_true(gg2c == rg2c && gc2g == rc2g, "t24 graph rollback page tables match anchor-only ref");
+            expect_true(graph_pool.read_admitted_count(l, st) == ref.read_admitted_count(l, st),
+                        "t24 graph admitted_count matches anchor-only ref");
+        }
+        // Next-step attention output over post-rollback hot slab must match ref!
+        const int64_t epos = ref.effective_pos(p0);
+        auto run_att = [&](BasinKvPool& p, float* dst) {
+            const Kvq8 kq = is_q8 ? Kvq8{p.hot_k_q8(l), p.hot_k_scale(l), kv_stride} : Kvq8{};
+            const Kvq8 vq = is_q8 ? Kvq8{p.hot_v_q8(l), p.hot_v_scale(l), kv_stride} : Kvq8{};
+            attend(d_q, is_q8 ? nullptr : p.hot_k(l), is_q8 ? nullptr : p.hot_v(l), epos, 1, d_score, 1, dst,
+                   D, Hq, Hk, scale, st, 0, 0, false, nullptr, 0, 0, kq, vq);
+        };
+        run_att(ref, d_out_ref);
+        run_att(eager_pool, d_out_e);
+        if (graph_pool.is_using_uva()) run_att(graph_pool, d_out_g);
+        check_cuda(cudaStreamSynchronize(st), "t24 att sync");
+        check_cuda(cudaMemcpy(o_ref.data(), d_out_ref, o_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "t24 oref");
+        check_cuda(cudaMemcpy(o_e.data(), d_out_e, o_e.size() * sizeof(float), cudaMemcpyDeviceToHost), "t24 oe");
+        // After a block-boundary rollback (289 -> 288), block 17 was reconstructed from host KV (INT8 / WHT-INT4)
+        // whereas unrolled ref kept block 17 in raw hot precision: graph vs eager must match tightly (< 1e-5f),
+        // and both stay close to ref (bounded solely by host-KV quant of block 17, with identical page tables).
+        const float ref_tol = (hq_mode == BasinHostQuant::kWhtInt4) ? 0.15f : 0.05f;
+        float max_e = 0.0f, max_g = 0.0f, max_ge = 0.0f;
+        for (size_t k = 0; k < o_ref.size(); ++k) max_e = std::max(max_e, std::fabs(o_e[k] - o_ref[k]));
+        expect_true(std::isfinite(max_e) && max_e < ref_tol,
+                    "t24 eager post-rollback attention matches anchor-only ref within host-KV quant bound");
+        if (graph_pool.is_using_uva()) {
+            check_cuda(cudaMemcpy(o_g.data(), d_out_g, o_g.size() * sizeof(float), cudaMemcpyDeviceToHost), "t24 og");
+            for (size_t k = 0; k < o_ref.size(); ++k) {
+                max_g = std::max(max_g, std::fabs(o_g[k] - o_ref[k]));
+                max_ge = std::max(max_ge, std::fabs(o_g[k] - o_e[k]));
+            }
+            expect_true(std::isfinite(max_g) && max_g < ref_tol,
+                        "t24 graph post-rollback attention matches anchor-only ref within host-KV quant bound");
+            expect_true(max_ge < 1e-5f, "t24 graph vs eager post-rollback attention exact parity");
+        }
+    }
+
+    // Part B: Resident boundary pos=255 -> 256 (eff_seq_len == W*B == 256 -> must admit 0 blocks).
+    {
+        BasinKvPool rg, re;
+        rg.init(cfg);
+        re.init(cfg);
+        const int32_t res_m1 = W * B - 1;
+        rg.append_prefill_chunk_f32(0, d_k, d_v, 0, res_m1, st);
+        re.append_prefill_chunk_f32(0, d_k, d_v, 0, res_m1, st);
+        check_cuda(cudaStreamSynchronize(st), "t24b prefill sync");
+        const long long rp0 = res_m1, rp1 = res_m1 + 1;
+        check_cuda(cudaMemcpyAsync(d_pos0, &rp0, sizeof(long long), cudaMemcpyHostToDevice, st), "t24b p0");
+        check_cuda(cudaMemcpyAsync(d_pos1, &rp1, sizeof(long long), cudaMemcpyHostToDevice, st), "t24b p1");
+        re.append_decode_token_f32(0, d_k + static_cast<size_t>(rp0) * kv_stride,
+                                   d_v + static_cast<size_t>(rp0) * kv_stride, static_cast<int32_t>(rp0), st);
+        re.append_decode_token_f32(0, d_k + static_cast<size_t>(rp1) * kv_stride,
+                                   d_v + static_cast<size_t>(rp1) * kv_stride, static_cast<int32_t>(rp1), st);
+        re.submit_lookahead_f32(0, d_q, st, -1, /*seq_len_back=*/1);
+        if (rg.is_using_uva()) {
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            rg.join_all_pending(st);
+            check_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "t24b begin");
+            rg.append_decode_token_graph_f32(0, d_k + static_cast<size_t>(rp0) * kv_stride,
+                                             d_v + static_cast<size_t>(rp0) * kv_stride, d_pos0, st);
+            rg.append_decode_token_graph_f32(0, d_k + static_cast<size_t>(rp1) * kv_stride,
+                                             d_v + static_cast<size_t>(rp1) * kv_stride, d_pos1, st);
+            rg.submit_lookahead_graph_f32(0, d_q, st, -1, /*seq_len_back=*/1);
+            rg.join_bg_in_capture(st);
+            check_cuda(cudaStreamEndCapture(st, &graph), "t24b end");
+            check_cuda(cudaGraphInstantiateWithFlags(&exec, graph, 0), "t24b inst");
+            cudaGraphDestroy(graph);
+            rg.mark_device_state_dirty();
+            check_cuda(cudaGraphLaunch(exec, st), "t24b launch");
+            cudaGraphExecDestroy(exec);
+        }
+        check_cuda(cudaStreamSynchronize(st), "t24b sync");
+        expect_true(re.read_admitted_count(0, st) == 0, "t24b eager resident-1 boundary admits 0 blocks");
+        if (rg.is_using_uva()) {
+            expect_true(rg.read_admitted_count(0, st) == 0, "t24b graph resident-1 boundary admits 0 blocks");
+        }
+    }
+
+    // Part C: submit_select_from_scores(..., seq_len_back=1) at block boundary excludes rotated block 14.
+    {
+        BasinKvPool qsa_pool;
+        qsa_pool.init(cfg);
+        qsa_pool.append_prefill_chunk_f32(0, d_k, d_v, 0, prefill_n, st);
+        qsa_pool.append_decode_token_f32(0, d_k + static_cast<size_t>(p0) * kv_stride,
+                                         d_v + static_cast<size_t>(p0) * kv_stride, static_cast<int32_t>(p0), st);
+        qsa_pool.append_decode_token_f32(0, d_k + static_cast<size_t>(p1) * kv_stride,
+                                         d_v + static_cast<size_t>(p1) * kv_stride, static_cast<int32_t>(p1), st);
+        std::vector<float> h_ext(static_cast<size_t>(Hk) * M, 0.1f);
+        for (int32_t h = 0; h < Hk; ++h) {
+            h_ext[static_cast<size_t>(h) * M + rotated_blk] = 1000.0f;
+            h_ext[static_cast<size_t>(h) * M + cold_needle_blk] = 50.0f;
+        }
+        float* ext_buf = qsa_pool.external_scores_buffer(0);
+        check_cuda(cudaMemcpyAsync(ext_buf, h_ext.data(), h_ext.size() * sizeof(float), cudaMemcpyHostToDevice, st), "t24c ext");
+        qsa_pool.submit_select_from_scores(0, ext_buf, st, 2, /*seq_len_back=*/1);
+        qsa_pool.wait_layer_ready(0, st);
+        check_cuda(cudaStreamSynchronize(st), "t24c sync");
+        std::vector<int32_t> g2c, c2g;
+        qsa_pool.read_page_tables(0, g2c, c2g, st);
+        for (int32_t h = 0; h < Hk; ++h) {
+            expect_true(c2g[static_cast<size_t>(h) * M + rotated_blk] == -1,
+                        "t24c submit_select_from_scores seq_len_back=1 excludes rotated block 14");
+            const int32_t cs = c2g[static_cast<size_t>(h) * M + cold_needle_blk];
+            expect_true(cs >= cfg.sink_blocks && cs < cfg.local_slot_start(),
+                        "t24c submit_select_from_scores seq_len_back=1 admits cold block 5");
+        }
+    }
+
+    cudaStreamDestroy(st);
+    cudaFree(d_pos1);
+    cudaFree(d_pos0);
+    cudaFree(d_out_e);
+    cudaFree(d_out_g);
+    cudaFree(d_out_ref);
+    cudaFree(d_score);
+    cudaFree(d_q);
+    cudaFree(d_v);
+    cudaFree(d_k);
+}
+
+// ---- Test 25: Packed I/O optimization (V-skip summary rebuild, reusable scratch, block-major I/O, deferred Case C) ----
+void test_packed_io_opt_multisegment_and_deferred(BasinIndexMode idx_mode, BasinHostQuant hq_mode,
+                                                  BasinHotQuant hotq_mode, bool paged, bool disable_uva) {
+    if (paged && disable_uva) return;
+    if (paged) {
+        int can_map = 0;
+        check_cuda(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0), "t25 canMapHostMemory");
+        if (!can_map) return;
+    }
+    std::printf("Test 25: Packed I/O opt (idx=%s, host=%s, hot=%s, paged=%s, uva=%s)...\n",
+                basinkv_index_mode_name(idx_mode), basinkv_host_quant_name(hq_mode),
+                basinkv_hot_quant_name(hotq_mode), paged ? "on" : "off", disable_uva ? "off" : "on");
+
+    cudaStream_t st = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "t25 stream");
+
+    BasinKvConfig cfg;
+    cfg.n_layers = 2;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 128;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 10;
+    cfg.local_blocks = 4; // W = 16 -> W * B = 256 resident tokens
+    cfg.max_seq_len = 1024;
+    cfg.transfer_cap = 4;
+    cfg.index_mode = idx_mode;
+    cfg.host_quant = hq_mode;
+    cfg.hot_quant = hotq_mode;
+    cfg.disable_uva = disable_uva;
+
+    const int32_t Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim, B = cfg.block_size;
+    const size_t kv_stride = static_cast<size_t>(Hk) * D;
+    const size_t hq_stride = static_cast<size_t>(Hq) * D;
+    const int32_t import_len = 507; // 31 full blocks + 11 open tail (> W * B = 256)
+    const int32_t dec_steps  = 18;  // crosses block 31->32 boundary at 512 -> 525
+    const int32_t total_n    = import_len + dec_steps;
+    const int32_t needle_blk = 7;
+
+    std::mt19937 rng(25001u + static_cast<unsigned>(idx_mode) * 31u + static_cast<unsigned>(hq_mode) * 17u +
+                     static_cast<unsigned>(hotq_mode) * 7u + (paged ? 3u : 0u) + (disable_uva ? 1u : 0u));
+    std::normal_distribution<float> nd(0.0f, 0.75f);
+    std::vector<float> h_k(static_cast<size_t>(total_n) * kv_stride);
+    std::vector<float> h_v(static_cast<size_t>(total_n) * kv_stride);
+    std::vector<float> h_q(static_cast<size_t>(dec_steps) * hq_stride);
+    for (float& x : h_k) x = nd(rng);
+    for (float& x : h_v) x = nd(rng);
+    for (float& x : h_q) x = nd(rng);
+    for (int32_t t = 0; t < B; ++t) {
+        for (int32_t h = 0; h < Hk; ++h) {
+            for (int32_t d = 0; d < D; ++d) {
+                const size_t idx = (static_cast<size_t>(needle_blk * B + t) * Hk + h) * D + d;
+                h_k[idx] = 3.5f * h_q[static_cast<size_t>(h * (Hq / Hk)) * D + d];
+                h_v[idx] = (d % 2 == 0) ? 1.25f : -0.75f;
+            }
+        }
+    }
+
+    float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_oa = nullptr, *d_ob = nullptr, *d_sc = nullptr, *d_score = nullptr;
+    uint16_t *d_mka = nullptr, *d_mva = nullptr, *d_mkb = nullptr, *d_mvb = nullptr;
+    long long* d_pos = nullptr;
+    check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t25 dk");
+    check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t25 dv");
+    check_cuda(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "t25 dq");
+    check_cuda(cudaMalloc(&d_oa, hq_stride * sizeof(float)), "t25 oa");
+    check_cuda(cudaMalloc(&d_ob, hq_stride * sizeof(float)), "t25 ob");
+    check_cuda(cudaMalloc(&d_sc, static_cast<size_t>(Hk) * cfg.max_blocks() * sizeof(float)), "t25 sc");
+    check_cuda(cudaMemset(d_sc, 0, static_cast<size_t>(Hk) * cfg.max_blocks() * sizeof(float)), "t25 zero sc");
+    check_cuda(cudaMalloc(&d_score, static_cast<size_t>(Hq) * static_cast<size_t>(cfg.max_seq_len) * sizeof(float)), "t25 score");
+    check_cuda(cudaMalloc(&d_mka, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mka");
+    check_cuda(cudaMalloc(&d_mva, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mva");
+    check_cuda(cudaMalloc(&d_mkb, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mkb");
+    check_cuda(cudaMalloc(&d_mvb, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mvb");
+    check_cuda(cudaMalloc(&d_pos, sizeof(long long)), "t25 dpos");
+    check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t25 h2d k");
+    check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t25 h2d v");
+    check_cuda(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "t25 h2d q");
+
+    std::shared_ptr<BasinKvBlockStore> store;
+    if (paged) store = BasinKvBlockStore::create(cfg, 8, 0, 800);
+
+    auto init_pool = [&](BasinKvPool& p) {
+        if (paged) p.init(cfg, store);
+        else       p.init(cfg);
+    };
+
+    BasinKvPool src_pool, single_pool, multi_pool;
+    init_pool(src_pool);
+    init_pool(single_pool);
+    init_pool(multi_pool);
+
+    const size_t row_b = src_pool.packed_row_bytes();
+    std::vector<std::vector<uint8_t>> packed(static_cast<size_t>(cfg.n_layers),
+                                             std::vector<uint8_t>(static_cast<size_t>(import_len) * row_b));
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+        src_pool.append_prefill_chunk_f32(l, d_k, d_v, 0, import_len, st);
+        src_pool.export_rows_packed(l, 0, import_len, packed[static_cast<size_t>(l)].data(), st);
+    }
+
+    // 1) Single-segment vs 5-segment restore (including short->sparse crossing, intra-tail while deferred,
+    //    exact block boundary completion, open-tail continuation, and paged preflight_import_all_layers).
+    const int32_t segs[][2] = {{0, 117}, {117, 193}, {310, 7}, {317, 179}, {496, 11}};
+    if (paged) single_pool.preflight_import_all_layers(0, import_len, -1, st);
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+        single_pool.import_rows_packed(l, packed[static_cast<size_t>(l)].data(), 0, import_len, st);
+    }
+    for (const auto& sg : segs) {
+        if (paged) multi_pool.preflight_import_all_layers(sg[0], sg[1], -1, st);
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            const auto& src_b = packed[static_cast<size_t>(l)];
+            multi_pool.import_rows_packed(l, src_b.data() + static_cast<size_t>(sg[0]) * row_b, sg[0], sg[1], st);
+        }
+    }
+
+    auto read_mat = [&](BasinKvPool& p, int32_t l, int32_t row0, int32_t cnt,
+                        uint16_t* dk, uint16_t* dv, std::vector<uint16_t>& hk, std::vector<uint16_t>& hv) {
+        p.materialize_range_f16(l, row0, cnt, dk, dv, st);
+        check_cuda(cudaStreamSynchronize(st), "t25 mat sync");
+        hk.resize(static_cast<size_t>(cnt) * kv_stride);
+        hv.resize(static_cast<size_t>(cnt) * kv_stride);
+        check_cuda(cudaMemcpy(hk.data(), dk, hk.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t25 d2h mk");
+        check_cuda(cudaMemcpy(hv.data(), dv, hv.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t25 d2h mv");
+    };
+
+    const bool is_q8 = (hotq_mode == BasinHotQuant::kQ8_0);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    auto run_attend = [&](BasinKvPool& p, int32_t l, const float* q_row, int32_t pos, float* d_out) {
+        const int64_t epos = p.effective_pos(pos);
+        if (is_q8) {
+            const Kvq8 kq{p.hot_k_q8(l), p.hot_k_scale(l), kv_stride};
+            const Kvq8 vq{p.hot_v_q8(l), p.hot_v_scale(l), kv_stride};
+            attend(q_row, nullptr, nullptr, epos, 1, d_score, 1, d_out, D, Hq, Hk, scale, st, 0, 0, false, nullptr, 0, 0, kq, vq);
+        } else {
+            attend(q_row, p.hot_k(l), p.hot_v(l), epos, 1, d_score, 1, d_out, D, Hq, Hk, scale, st);
+        }
+    };
+
+    // Verify BEFORE settling: full & unaligned packed export, rebuilt summaries, and full materialize_range_f16 (incl. open tail).
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+        const auto& src_b = packed[static_cast<size_t>(l)];
+        std::vector<uint8_t> out_s(src_b.size()), out_m(src_b.size());
+        single_pool.export_rows_packed(l, 0, import_len, out_s.data(), st);
+        multi_pool.export_rows_packed(l, 0, import_len, out_m.data(), st);
+        expect_true(out_s == src_b && out_m == src_b, "t25 deferred export_rows_packed is 100% bit-identical");
+
+        // Unaligned block-major slice export checks (sub-block, cross-block, and open-tail boundary).
+        for (const auto& sl : std::vector<std::pair<int32_t, int32_t>>{{5, 7}, {13, 379}, {491, 16}}) {
+            std::vector<uint8_t> sl_s(static_cast<size_t>(sl.second) * row_b);
+            std::vector<uint8_t> sl_m(sl_s.size());
+            single_pool.export_rows_packed(l, sl.first, sl.second, sl_s.data(), st);
+            multi_pool.export_rows_packed(l, sl.first, sl.second, sl_m.data(), st);
+            expect_true(std::memcmp(sl_s.data(), src_b.data() + static_cast<size_t>(sl.first) * row_b, sl_s.size()) == 0 &&
+                            sl_s == sl_m,
+                        "t25 unaligned block-major slice export_rows_packed is 100% bit-identical");
+        }
+
+        // Rebuilt Quest / Sphere summaries (V-skip rebuild) must match bit-for-bit across all valid flushed blocks
+        // [0..flushed_blks) and rank planted needle #1 (avoid comparing unsealed trailing blocks past flushed_blks).
+        const int32_t flushed_blks = import_len / B;
+        if (idx_mode == BasinIndexMode::kQuestInt8) {
+            std::vector<int8_t> mn_s, mx_s, mn_m, mx_m;
+            std::vector<float> smn_s, smx_s, smn_m, smx_m;
+            single_pool.read_quest_index(l, mn_s, mx_s, smn_s, smx_s, st);
+            multi_pool.read_quest_index(l, mn_m, mx_m, smn_m, smx_m, st);
+            bool eq = true;
+            for (int32_t h = 0; h < Hk && eq; ++h) {
+                for (int32_t b = 0; b < flushed_blks && eq; ++b) {
+                    const size_t idx = static_cast<size_t>(h) * cfg.max_blocks() + b;
+                    if (smn_s[idx] != smn_m[idx] || smx_s[idx] != smx_m[idx]) eq = false;
+                    const size_t off = idx * static_cast<size_t>(D);
+                    if (std::memcmp(mn_s.data() + off, mn_m.data() + off, static_cast<size_t>(D)) != 0 ||
+                        std::memcmp(mx_s.data() + off, mx_m.data() + off, static_cast<size_t>(D)) != 0) eq = false;
+                }
+            }
+            expect_true(eq, "t25 multi-segment Quest summary index matches single-segment bit-identically");
+        } else {
+            std::vector<uint8_t> pk_s, pk_m;
+            std::vector<float> sc_s, sc_m;
+            std::vector<uint16_t> rad_s, rad_m;
+            single_pool.read_sphere_index(l, pk_s, sc_s, rad_s, st);
+            multi_pool.read_sphere_index(l, pk_m, sc_m, rad_m, st);
+            bool eq = true;
+            for (int32_t h = 0; h < Hk && eq; ++h) {
+                for (int32_t b = 0; b < flushed_blks && eq; ++b) {
+                    const size_t idx = static_cast<size_t>(h) * cfg.max_blocks() + b;
+                    if (sc_s[idx] != sc_m[idx]) eq = false;
+                    if (rad_s[idx * 2] != rad_m[idx * 2] || rad_s[idx * 2 + 1] != rad_m[idx * 2 + 1]) eq = false;
+                    const size_t off = idx * static_cast<size_t>(D / 2);
+                    if (std::memcmp(pk_s.data() + off, pk_m.data() + off, static_cast<size_t>(D / 2)) != 0) eq = false;
+                }
+            }
+            expect_true(eq, "t25 multi-segment Sphere summary index matches single-segment bit-identically");
+        }
+
+        multi_pool.score_layer_f32(l, d_q, d_sc, st);
+        check_cuda(cudaStreamSynchronize(st), "t25 score sync");
+        std::vector<float> h_sc(static_cast<size_t>(Hk) * cfg.max_blocks());
+        check_cuda(cudaMemcpy(h_sc.data(), d_sc, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost), "t25 d2h sc");
+        const int32_t nb = (import_len + B - 1) / B;
+        const int32_t elig_end = nb - cfg.local_blocks;
+        for (int32_t h = 0; h < Hk; ++h) {
+            int32_t best_b = -1;
+            float best_v = -std::numeric_limits<float>::infinity();
+            for (int32_t b = cfg.sink_blocks; b < elig_end; ++b) {
+                const float v = h_sc[static_cast<size_t>(h) * cfg.max_blocks() + b];
+                if (v > best_v) { best_v = v; best_b = b; }
+            }
+            expect_true(best_b == needle_blk, "t25 V-skip rebuilt summary ranks planted needle #1");
+        }
+
+        // Materialize all rows [0..507) (including open tail from host!) while still deferred.
+        std::vector<uint16_t> ks, vs, km, vm;
+        read_mat(single_pool, l, 0, import_len, d_mka, d_mva, ks, vs);
+        read_mat(multi_pool, l, 0, import_len, d_mkb, d_mvb, km, vm);
+        expect_true(ks == km && vs == vm, "t25 deferred materialize_range_f16 (incl. open tail) is 100% bit-identical");
+
+        // Settle via read_page_tables: page tables must match bit-identically and satisfy invariants.
+        std::vector<int32_t> g_s, c_s, g_m, c_m;
+        single_pool.read_page_tables(l, g_s, c_s, st);
+        multi_pool.read_page_tables(l, g_m, c_m, st);
+        expect_true(g_s == g_m && c_s == c_m, "t25 multi-segment page tables match single-segment bit-identically");
+        check_cuda(cudaStreamSynchronize(st), "t25 settled pt sync");
+        verify_page_table_invariants(multi_pool, l, "t25_multi_settled");
+    }
+
+    // 2) Decode attention parity across block boundary [507..525).
+    for (int32_t s = 0; s < dec_steps; ++s) {
+        const int32_t pos = import_len + s;
+        const float* k_row = d_k + static_cast<size_t>(pos) * kv_stride;
+        const float* v_row = d_v + static_cast<size_t>(pos) * kv_stride;
+        const float* q_row = d_q + static_cast<size_t>(s) * hq_stride;
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            single_pool.append_decode_token_f32(l, k_row, v_row, pos, st);
+            run_attend(single_pool, l, q_row, pos, d_oa);
+            single_pool.submit_lookahead_f32(l, q_row, st);
+
+            multi_pool.append_decode_token_f32(l, k_row, v_row, pos, st);
+            run_attend(multi_pool, l, q_row, pos, d_ob);
+            multi_pool.submit_lookahead_f32(l, q_row, st);
+
+            check_cuda(cudaStreamSynchronize(st), "t25 dec sync");
+            std::vector<float> oa(hq_stride), ob(hq_stride);
+            check_cuda(cudaMemcpy(oa.data(), d_oa, oa.size() * sizeof(float), cudaMemcpyDeviceToHost), "t25 d2h oa");
+            check_cuda(cudaMemcpy(ob.data(), d_ob, ob.size() * sizeof(float), cudaMemcpyDeviceToHost), "t25 d2h ob");
+            expect_true(oa == ob, "t25 multi-segment post-restore decode attention is 100% bit-identical");
+        }
+    }
+    single_pool.join_all_pending(st);
+    multi_pool.join_all_pending(st);
+    check_cuda(cudaStreamSynchronize(st), "t25 dec final sync");
+
+    // 3) Overwrite (first < seq_len), truncate_layer (same-block & cross-block), append_prefill_chunk_f32,
+    //    copy_from, capture_prefix_cow, and graph-decode guard right after deferred import.
+    {
+        BasinKvPool ref_imp;
+        init_pool(ref_imp);
+        for (int32_t l = 0; l < cfg.n_layers; ++l)
+            ref_imp.import_rows_packed(l, packed[static_cast<size_t>(l)].data(), 0, import_len, st);
+        std::vector<uint16_t> kr_def, vr_def;
+        read_mat(ref_imp, 0, 0, import_len, d_mka, d_mva, kr_def, vr_def);
+        std::vector<int32_t> g_ref, c_ref;
+        ref_imp.read_page_tables(0, g_ref, c_ref, st);
+        std::vector<uint16_t> kr_all, vr_all;
+        read_mat(ref_imp, 0, 0, import_len, d_mka, d_mva, kr_all, vr_all);
+
+        // (a) Overwrite while deferred (intra-tail & cross-block)
+        {
+            BasinKvPool ow_pool;
+            init_pool(ow_pool);
+            ow_pool.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            ow_pool.import_rows_packed(0, packed[0].data() + static_cast<size_t>(501) * row_b, 501, 6, st);
+            ow_pool.import_rows_packed(0, packed[0].data() + static_cast<size_t>(280) * row_b, 280, import_len - 280, st);
+            std::vector<uint16_t> k_ow, v_ow;
+            read_mat(ow_pool, 0, 0, import_len, d_mkb, d_mvb, k_ow, v_ow);
+            expect_true(k_ow == kr_def && v_ow == vr_def, "t25 overwrite right after deferred import is bit-identical while deferred");
+            verify_page_table_invariants(ow_pool, 0, "t25_ow");
+            read_mat(ow_pool, 0, 0, import_len, d_mkb, d_mvb, k_ow, v_ow);
+            expect_true(k_ow == kr_all && v_ow == vr_all, "t25 overwrite right after deferred import is bit-identical after settle");
+        }
+
+        // (b) truncate_layer right after deferred import (same open block 507->501, cross-block 501->300, short 300->150)
+        {
+            BasinKvPool tr_pool;
+            init_pool(tr_pool);
+            tr_pool.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            tr_pool.truncate_layer(0, 501, st);
+            std::vector<uint16_t> k_tr, v_tr;
+            read_mat(tr_pool, 0, 0, 501, d_mkb, d_mvb, k_tr, v_tr);
+            expect_true(std::memcmp(k_tr.data(), kr_all.data(), static_cast<size_t>(501) * kv_stride * sizeof(uint16_t)) == 0 &&
+                            std::memcmp(v_tr.data(), vr_all.data(), static_cast<size_t>(501) * kv_stride * sizeof(uint16_t)) == 0,
+                        "t25 same-block truncate right after deferred import preserves host open tail bit-identically");
+            verify_page_table_invariants(tr_pool, 0, "t25_tr501");
+            tr_pool.truncate_layer(0, 300, st);
+            check_cuda(cudaStreamSynchronize(st), "t25 tr300 sync");
+            verify_page_table_invariants(tr_pool, 0, "t25_tr300");
+            tr_pool.truncate_layer(0, 150, st);
+            check_cuda(cudaStreamSynchronize(st), "t25 tr150 sync");
+            verify_page_table_invariants(tr_pool, 0, "t25_tr150");
+        }
+
+        // (c) Unaligned append_prefill_chunk_f32 right after deferred import (completes host open tail block 31)
+        {
+            BasinKvPool pf_def, pf_set;
+            init_pool(pf_def);
+            init_pool(pf_set);
+            pf_def.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            pf_set.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            pf_set.join_all_pending(st); // explicitly settle pf_set first
+            pf_def.append_prefill_chunk_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                            d_v + static_cast<size_t>(import_len) * kv_stride, import_len, dec_steps, st);
+            pf_set.append_prefill_chunk_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                            d_v + static_cast<size_t>(import_len) * kv_stride, import_len, dec_steps, st);
+            std::vector<uint16_t> kp_d, vp_d, kp_s, vp_s;
+            read_mat(pf_def, 0, 0, total_n, d_mka, d_mva, kp_d, vp_d);
+            read_mat(pf_set, 0, 0, total_n, d_mkb, d_mvb, kp_s, vp_s);
+            expect_true(kp_d == kp_s && vp_d == vp_s, "t25 unaligned prefill after deferred import matches settled pool bit-identically");
+        }
+
+        // (d) copy_from right after deferred import (no manual settle!)
+        {
+            BasinKvPool cf_src, cf_dst;
+            init_pool(cf_src);
+            init_pool(cf_dst);
+            for (int32_t l = 0; l < cfg.n_layers; ++l)
+                cf_src.import_rows_packed(l, packed[static_cast<size_t>(l)].data(), 0, import_len, st);
+            cf_dst.copy_from(cf_src, st);
+            std::vector<int32_t> g_cf, c_cf;
+            cf_dst.read_page_tables(0, g_cf, c_cf, st);
+            expect_true(g_cf == g_ref && c_cf == c_ref, "t25 copy_from right after deferred import reproduces exact page tables");
+            std::vector<uint16_t> k_cf, v_cf;
+            read_mat(cf_dst, 0, 0, import_len, d_mkb, d_mvb, k_cf, v_cf);
+            expect_true(k_cf == kr_all && v_cf == vr_all, "t25 copy_from right after deferred import reproduces exact K/V");
+        }
+
+        // (e) capture_prefix_cow + mount_prefix_cow right after deferred import (paged mode)
+        if (paged) {
+            BasinKvPool cow_src, cow_dst;
+            init_pool(cow_src);
+            init_pool(cow_dst);
+            for (int32_t l = 0; l < cfg.n_layers; ++l)
+                cow_src.import_rows_packed(l, packed[static_cast<size_t>(l)].data(), 0, import_len, st);
+            const uint64_t snap_id = cow_src.capture_prefix_cow(import_len, st);
+            expect_true(snap_id != 0, "t25 capture_prefix_cow right after deferred import succeeds");
+            expect_true(cow_dst.mount_prefix_cow(snap_id, -1, st), "t25 mount_prefix_cow after deferred capture succeeds");
+            std::vector<int32_t> g_cw, c_cw;
+            cow_dst.read_page_tables(0, g_cw, c_cw, st);
+            expect_true(g_cw == g_ref && c_cw == c_ref, "t25 CoW mounted page tables match reference");
+            std::vector<uint16_t> k_cw, v_cw;
+            read_mat(cow_dst, 0, 0, import_len, d_mkb, d_mvb, k_cw, v_cw);
+            expect_true(k_cw == kr_all && v_cw == vr_all, "t25 CoW mounted K/V matches reference");
+            store->release_prefix(snap_id, st);
+        }
+
+        // (f) Graph decode guard while deferred + automatic settle via join_all_pending() (UVA mode)
+        if (!disable_uva) {
+            BasinKvPool g_pool, e_pool;
+            init_pool(g_pool);
+            init_pool(e_pool);
+            if (g_pool.is_using_uva()) {
+                g_pool.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+                e_pool.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+                const long long p0 = import_len;
+                check_cuda(cudaMemcpy(d_pos, &p0, sizeof(long long), cudaMemcpyHostToDevice), "t25 dpos");
+                expect_throws([&] {
+                    g_pool.append_decode_token_graph_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                                         d_v + static_cast<size_t>(import_len) * kv_stride, d_pos, st);
+                }, "t25 graph decode before settle throws");
+                g_pool.join_all_pending(st);
+                g_pool.append_decode_token_graph_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                                     d_v + static_cast<size_t>(import_len) * kv_stride, d_pos, st);
+                g_pool.sync_host_state(st);
+                e_pool.append_decode_token_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                               d_v + static_cast<size_t>(import_len) * kv_stride, import_len, st);
+                std::vector<uint16_t> kg, vg, ke, ve;
+                read_mat(g_pool, 0, 0, import_len + 1, d_mka, d_mva, kg, vg);
+                read_mat(e_pool, 0, 0, import_len + 1, d_mkb, d_mvb, ke, ve);
+                expect_true(kg == ke && vg == ve, "t25 graph decode after join_all_pending settle matches eager bit-identically");
+            }
+        }
+    }
+
+    if (paged) {
+        expect_true(store->verify(st).consistent, "t25 paged store accounting consistent after all deferred packed ops");
+    }
+
+    cudaFree(d_pos);
+    cudaFree(d_mvb);
+    cudaFree(d_mkb);
+    cudaFree(d_mva);
+    cudaFree(d_mka);
+    cudaFree(d_score);
+    cudaFree(d_sc);
+    cudaFree(d_ob);
+    cudaFree(d_oa);
+    cudaFree(d_q);
+    cudaFree(d_v);
+    cudaFree(d_k);
+    cudaStreamDestroy(st);
+}
+
+void test_vram_bytes_lifecycle() {
+    BasinKvConfig cfg;
+    cfg.n_layers = 2;
+    cfg.n_head_q = 4;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 64;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 4;
+    cfg.local_blocks = 2;
+    cfg.max_seq_len = 256;
+    cfg.index_mode = BasinIndexMode::kQuestInt8;
+    cfg.host_quant = BasinHostQuant::kInt8;
+    cfg.hot_quant = BasinHotQuant::kF16;
+
+    BasinKvPool pool;
+    expect_true(pool.vram_bytes() == 0u, "t_vram uninitialized pool reports 0");
+    pool.init(cfg);
+    const BasinKvFootprint fp = pool.footprint();
+    expect_true(fp.gpu_total_bytes > 0u, "t_vram footprint gpu_total_bytes > 0");
+    expect_true(pool.vram_bytes() == static_cast<uint64_t>(fp.gpu_total_bytes),
+                "t_vram initialized pool matches footprint.gpu_total_bytes");
+    pool.destroy();
+    expect_true(pool.vram_bytes() == 0u, "t_vram destroyed pool reports 0");
+}
+
+// Test 27: Cross-stream io_scratch_dev fencing across import_rows_packed (stream A),
+// pad_zeros_to (stream B), and export_rows_f16 / import_rows_f16 (stream A).
+void test_cross_stream_io_scratch_fence() {
+    std::printf("Test 27: Cross-stream io_scratch_dev fence (import_rows_packed -> pad_zeros_to -> export_rows_f16)...\n");
+    BasinKvConfig cfg;
+    cfg.n_layers = 1;
+    cfg.n_head_q = 4;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 64;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 4;
+    cfg.local_blocks = 2;
+    cfg.max_seq_len = 256;
+    cfg.index_mode = BasinIndexMode::kQuestInt8;
+    cfg.host_quant = BasinHostQuant::kInt8;
+    cfg.hot_quant = BasinHotQuant::kF16;
+
+    cudaStream_t st_a = nullptr, st_b = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&st_a, cudaStreamNonBlocking), "t27 st_a");
+    check_cuda(cudaStreamCreateWithFlags(&st_b, cudaStreamNonBlocking), "t27 st_b");
+
+    const int32_t n0 = 96;
+    const int32_t n1 = 128;
+    const size_t row_elems = static_cast<size_t>(cfg.n_head_kv) * cfg.head_dim;
+    std::vector<float> h_k(static_cast<size_t>(n0) * row_elems);
+    std::vector<float> h_v(static_cast<size_t>(n0) * row_elems);
+    for (size_t i = 0; i < h_k.size(); ++i) {
+        h_k[i] = 0.01f * static_cast<float>((i % 37) - 18);
+        h_v[i] = 0.02f * static_cast<float>((i % 29) - 14);
+    }
+    float *d_k = nullptr, *d_v = nullptr;
+    check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t27 dk");
+    check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t27 dv");
+    check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t27 h2d k");
+    check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t27 h2d v");
+
+    BasinKvPool src, dst;
+    src.init(cfg);
+    dst.init(cfg);
+    src.append_prefill_chunk_f32(0, d_k, d_v, 0, n0, st_a);
+    const size_t row_b = src.packed_row_bytes();
+    std::vector<uint8_t> packed(static_cast<size_t>(n0) * row_b);
+    src.export_rows_packed(0, 0, n0, packed.data(), st_a);
+
+    // Import packed on stream A, immediately pad_zeros_to on stream B (shares io_scratch_dev),
+    // then export_rows_f16 on stream A without manual stream sync between calls.
+    dst.import_rows_packed(0, packed.data(), 0, n0, st_a);
+    dst.pad_zeros_to(0, n1, st_b);
+    std::vector<uint16_t> ek(static_cast<size_t>(n1) * row_elems, 0x1234);
+    std::vector<uint16_t> ev(static_cast<size_t>(n1) * row_elems, 0x1234);
+    dst.export_rows_f16(0, 0, n1, ek.data(), ev.data(), st_a);
+
+    // Export reference prefix from src on stream B and compare.
+    std::vector<uint16_t> rk(static_cast<size_t>(n0) * row_elems, 0);
+    std::vector<uint16_t> rv(static_cast<size_t>(n0) * row_elems, 0);
+    src.export_rows_f16(0, 0, n0, rk.data(), rv.data(), st_b);
+
+    expect_true(std::memcmp(ek.data(), rk.data(), rk.size() * sizeof(uint16_t)) == 0 &&
+                std::memcmp(ev.data(), rv.data(), rv.size() * sizeof(uint16_t)) == 0,
+                "t27 cross-stream import_rows_packed -> pad_zeros_to -> export_rows_f16 prefix bit-exact");
+    bool zeros_ok = true;
+    for (size_t i = static_cast<size_t>(n0) * row_elems; i < ek.size(); ++i) {
+        if (ek[i] != 0 || ev[i] != 0) { zeros_ok = false; break; }
+    }
+    expect_true(zeros_ok, "t27 cross-stream pad_zeros_to tail is exact zeros");
+
+    // Also test import_rows_f16 on stream B right after export_rows_f16 on stream A.
+    BasinKvPool dst2;
+    dst2.init(cfg);
+    dst2.import_rows_f16(0, ek.data(), ev.data(), 0, n1, st_b);
+    std::vector<uint16_t> ek2(static_cast<size_t>(n1) * row_elems, 0x5678);
+    std::vector<uint16_t> ev2(static_cast<size_t>(n1) * row_elems, 0x5678);
+    dst2.export_rows_f16(0, 0, n1, ek2.data(), ev2.data(), st_a);
+    bool zeros2_ok = true;
+    for (size_t i = static_cast<size_t>(n0) * row_elems; i < ek2.size(); ++i) {
+        if (ek2[i] != 0 || ev2[i] != 0) { zeros2_ok = false; break; }
+    }
+    expect_true(zeros2_ok, "t27 cross-stream import_rows_f16 -> export_rows_f16 zero tail intact");
+
+    dst2.destroy();
+    dst.destroy();
+    src.destroy();
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaStreamDestroy(st_a);
+    cudaStreamDestroy(st_b);
+}
+
 }  // namespace
 
 int main() {
@@ -3657,6 +4462,21 @@ int main() {
     test_q8_hot_long_graph_copy_and_crossload(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, true);
     test_q8_hot_qsa_external_scores(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8);
     test_q8_hot_qsa_external_scores(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4);
+    test_seq_len_back_anchor_isolation(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, BasinHotQuant::kF16);
+    test_seq_len_back_anchor_isolation(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kF16,  false, false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kF16,  false, true);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kF16,  true,  false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kF16,  false, false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kF16,  false, true);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kF16,  true,  false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kQ8_0, false, false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kQ8_0, true,  false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, false, false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, false, true);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, true,  false);
+    test_vram_bytes_lifecycle();
+    test_cross_stream_io_scratch_fence();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);

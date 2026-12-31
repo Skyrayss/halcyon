@@ -1,4 +1,5 @@
 #include "strata/poly/cold_budget.hpp"
+#include "win_read_ahead.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -262,6 +263,79 @@ void test_should_warm_ple_table() {
     CHECK(!should_warm_ple_table(0, ple, 0));
     CHECK(!should_warm_ple_table(64 * GiB, 0, 0));
     CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), ple, std::numeric_limits<size_t>::max() - 1024));
+
+    // 32 GB Windows partial-cache regression (8 GB GPU + 32 GB RAM, Qwen4 35B-A3B GSQ-RCO-IQ3_S):
+    // 10.73 GiB PLE + 9.64 GiB full .tmaclut + 1.25 GiB --conversation-cache-mib + 4.0 GiB headroom = 25.62 GiB.
+    // Even with 23.89 GiB free before load (or ~20.5 GiB at on_loaded()), warming MUST be skipped.
+    const size_t q4_ple = 10988 * MiB;
+    const size_t full_tmaclut = 9872 * MiB;
+    const size_t conv_1280 = 1280 * MiB;
+    CHECK(!should_warm_ple_table(24463 * MiB, q4_ple, full_tmaclut, conv_1280));
+    CHECK(!should_warm_ple_table(20992 * MiB, q4_ple, full_tmaclut, conv_1280));
+    CHECK(!should_warm_ple_table(24463 * MiB, q4_ple, full_tmaclut, 0));
+
+    // Conversation cache reservation alone can also tip a marginal 32 GB host over threshold.
+    CHECK(should_warm_ple_table(21000 * MiB, q4_ple, 5400 * MiB, 0));
+    CHECK(!should_warm_ple_table(21000 * MiB, q4_ple, 5400 * MiB, conv_1280));
+
+    // 32 GB host with 24 GB GPU (all_cached -> pending_cold = 0) still warms with 1280 MiB conv cache:
+    // 10.73 + 0 + 1.25 + 4.0 = 15.98 GiB < 20.0 GiB avail.
+    CHECK(should_warm_ple_table(20500 * MiB, q4_ple, 0, conv_1280));
+
+    // 48 GB and 64 GB hosts comfortably cover PLE + full .tmaclut + conv cache + headroom -> WARM.
+    CHECK(should_warm_ple_table(38 * GiB, q4_ple, full_tmaclut, conv_1280));
+    CHECK(should_warm_ple_table(48 * GiB, q4_ple, full_tmaclut, conv_1280));
+
+    // Exact conversation-cache boundary and saturation safety.
+    CHECK(!should_warm_ple_table(q4_ple + conv_1280 + 4 * GiB, q4_ple, 0, conv_1280));
+    CHECK(should_warm_ple_table(q4_ple + conv_1280 + 4 * GiB + 1, q4_ple, 0, conv_1280));
+    CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), q4_ple, 0,
+                                 std::numeric_limits<size_t>::max() - 1024));
+}
+
+void test_pending_mapped_cold_lut_bytes() {
+    constexpr size_t kPage = 4096;
+    constexpr size_t kExperts = 256;
+    constexpr size_t kLayers = 41;
+    // 960 KiB packed per expert across 41 MoE layers x 256 experts = 9,840 MiB (~9.61 GiB).
+    constexpr size_t kPacked = 960 * 1024;
+    const std::vector<size_t> layers(kLayers, kPacked);
+    std::vector<uint8_t> locked(kLayers * kExperts, 0);
+    std::vector<uint8_t> touched(kLayers * kExperts, 0);
+
+    // Partial cache: counts ALL unlocked, untouched experts (not just a preferred subset).
+    const size_t full = pending_mapped_cold_lut_bytes(/*all_cached=*/false, kExperts, kPage, layers, locked, touched);
+    CHECK(full == kLayers * kExperts * kPacked);
+
+    // All experts in VRAM: zero CPU misses at load -> 0 pending LUT bytes.
+    CHECK(pending_mapped_cold_lut_bytes(/*all_cached=*/true, kExperts, kPage, layers, locked, touched) == 0);
+
+    // Locked or already-touched experts are excluded (no double-counting with avail_phys_bytes),
+    // while all remaining unpreferred experts stay counted.
+    for (size_t i = 0; i < 6000; ++i) locked[i] = 1;
+    for (size_t i = 6000; i < 6100; ++i) touched[i] = 1;
+    locked[6000] = 1; // overlap between locked and touched must not subtract twice
+    const size_t rem = pending_mapped_cold_lut_bytes(false, kExperts, kPage, layers, locked, touched);
+    CHECK(rem == (kLayers * kExperts - 6100) * kPacked);
+
+    // Layer-split non-double-counting: card 0 owns layers 0..19, card 1 owns layers 20..40.
+    std::vector<size_t> card0(kLayers, 0), card1(kLayers, 0);
+    for (size_t il = 0; il < 20; ++il) card0[il] = kPacked;
+    for (size_t il = 20; il < kLayers; ++il) card1[il] = kPacked;
+    const std::vector<uint8_t> none(kLayers * kExperts, 0);
+    const size_t p0 = pending_mapped_cold_lut_bytes(false, kExperts, kPage, card0, none, none);
+    const size_t p1 = pending_mapped_cold_lut_bytes(false, kExperts, kPage, card1, none, none);
+    CHECK(p0 + p1 == full);
+
+    // Page-rounding for non-page-multiple packed sizes and saturation safety.
+    CHECK(round_up_page_sz(0, kPage) == 0);
+    CHECK(round_up_page_sz(4096, kPage) == 4096);
+    CHECK(round_up_page_sz(4097, kPage) == 8192);
+    CHECK(round_up_page_sz(std::numeric_limits<size_t>::max() - 10, kPage) == std::numeric_limits<size_t>::max());
+    const std::vector<size_t> unaligned = {4097, 0, 8192};
+    CHECK(pending_mapped_cold_lut_bytes(false, 2, kPage, unaligned, {}, {}) == 2 * 8192 + 2 * 8192);
+    CHECK(pending_mapped_cold_lut_bytes(false, 0, kPage, unaligned, {}, {}) == 0);
+    CHECK(pending_mapped_cold_lut_bytes(false, 2, 0, unaligned, {}, {}) == 0);
 }
 
 void test_plan_unbounded_cold_pool_zero_outside() {
@@ -492,6 +566,252 @@ void test_plan_unbounded_cold_pool_bound_multi_class() {
     }
 }
 
+void test_win_prefill_read_ahead_866() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    // 1. Env var parsing preserves explicit overrides and defaults to Auto.
+    CHECK(parse_win_read_ahead_mode(nullptr) == WinReadAheadMode::Auto);
+    CHECK(parse_win_read_ahead_mode("") == WinReadAheadMode::Auto);
+    CHECK(parse_win_read_ahead_mode("auto") == WinReadAheadMode::Auto);
+    CHECK(parse_win_read_ahead_mode("0") == WinReadAheadMode::Off);
+    CHECK(parse_win_read_ahead_mode("off") == WinReadAheadMode::Off);
+    CHECK(parse_win_read_ahead_mode("false") == WinReadAheadMode::Off);
+    CHECK(parse_win_read_ahead_mode("1") == WinReadAheadMode::ForceOn);
+    CHECK(parse_win_read_ahead_mode("on") == WinReadAheadMode::ForceOn);
+    CHECK(parse_win_read_ahead_mode("true") == WinReadAheadMode::ForceOn);
+
+    // Load-time read-ahead stays ON in Auto and ForceOn, OFF only when explicitly disabled.
+    CHECK(should_win_load_read_ahead(WinReadAheadMode::Auto));
+    CHECK(should_win_load_read_ahead(WinReadAheadMode::ForceOn));
+    CHECK(!should_win_load_read_ahead(WinReadAheadMode::Off));
+
+    // 2. #866 exact scenario: 48 GB RAM Windows host, 2x RTX 2060, 25.84 GiB combined cold experts,
+    //    ~28 GiB avail_phys + ~14 GiB mapped WS = 42 GiB, 8 GiB headroom, soft_mmap == false, mapper_done == true.
+    WinPrefillReadAheadInput box48{};
+    box48.mode = WinReadAheadMode::Auto;
+    box48.mapper_done = true;
+    box48.host_pages_dropped = false;
+    box48.soft_mmap = false;
+    box48.avail_phys_bytes = 28 * kGiB;
+    box48.mapped_ws_bytes = 14 * kGiB;
+    box48.total_outside_bytes = 26 * kGiB;
+    box48.headroom_bytes = 8 * kGiB;
+    CHECK(!should_win_prefill_read_ahead(box48));
+
+    // Explicit STRATA_READ_AHEAD=1 overrides Auto even on 48 GB host; =0 always disables.
+    WinPrefillReadAheadInput box48_force = box48;
+    box48_force.mode = WinReadAheadMode::ForceOn;
+    CHECK(should_win_prefill_read_ahead(box48_force));
+    WinPrefillReadAheadInput box48_off = box48;
+    box48_off.mode = WinReadAheadMode::Off;
+    CHECK(!should_win_prefill_read_ahead(box48_off));
+
+    // 3. Cold startup window (!mapper_done_) on 48 GB host still enables read-ahead until mapper finishes.
+    WinPrefillReadAheadInput cold_start = box48;
+    cold_start.mapper_done = false;
+    CHECK(should_win_prefill_read_ahead(cold_start));
+
+    // 4. Post-load external RAM pressure (e.g. heavy app leaves 12 GiB avail + 6 GiB WS < 26 + 8 GiB)
+    //    or host_pages_dropped_ re-enables read-ahead dynamically.
+    WinPrefillReadAheadInput pressure = box48;
+    pressure.avail_phys_bytes = 12 * kGiB;
+    pressure.mapped_ws_bytes = 6 * kGiB;
+    CHECK(should_win_prefill_read_ahead(pressure));
+
+    WinPrefillReadAheadInput dropped = box48;
+    dropped.host_pages_dropped = true;
+    CHECK(should_win_prefill_read_ahead(dropped));
+
+    // 5. Genuinely RAM-constrained 16 GB Windows laptop (20 GiB cold experts, 6.5 GiB avail + 4 GiB WS, soft_mmap):
+    //    read-ahead stays ON even after cold_pass_warmed == true.
+    WinPrefillReadAheadInput laptop16{};
+    laptop16.mode = WinReadAheadMode::Auto;
+    laptop16.mapper_done = true;
+    laptop16.soft_mmap = true;
+    laptop16.cold_pass_warmed = true;
+    laptop16.avail_phys_bytes = 6 * kGiB;
+    laptop16.mapped_ws_bytes = 4 * kGiB;
+    laptop16.total_outside_bytes = 14 * kGiB;
+    laptop16.headroom_bytes = 4 * kGiB;
+    CHECK(should_win_prefill_read_ahead(laptop16));
+
+    // 6. Multi-GPU --layer-split on 32 GB RAM host (25 GiB combined cold experts across 2 cards, 24 GiB capacity):
+    //    soft_mmap_ may be false per card, yet combined total_outside_bytes + headroom > capacity -> ON.
+    WinPrefillReadAheadInput split32{};
+    split32.mode = WinReadAheadMode::Auto;
+    split32.mapper_done = true;
+    split32.soft_mmap = false;
+    split32.avail_phys_bytes = 14 * kGiB;
+    split32.mapped_ws_bytes = 10 * kGiB;
+    split32.total_outside_bytes = 25 * kGiB;
+    split32.headroom_bytes = 4 * kGiB;
+    CHECK(should_win_prefill_read_ahead(split32));
+
+    // 7. Explicit --ram-experts-mib N on 48 GB host (soft_mmap_ == true, RAM sufficient):
+    //    warms cold tail on pass 1 (!cold_pass_warmed -> ON), then skips redundant ReadFile on pass 2+ (OFF).
+    WinPrefillReadAheadInput explicit_budget = box48;
+    explicit_budget.soft_mmap = true;
+    explicit_budget.cold_pass_warmed = false;
+    CHECK(should_win_prefill_read_ahead(explicit_budget));
+    explicit_budget.cold_pass_warmed = true;
+    CHECK(!should_win_prefill_read_ahead(explicit_budget));
+
+    // 8. All-cached, uncached pool/stage, unknown avail_phys fallback, and uint64_t overflow safety.
+    WinPrefillReadAheadInput cached = laptop16;
+    cached.all_cached = true;
+    CHECK(!should_win_prefill_read_ahead(cached));
+    WinPrefillReadAheadInput uncached = laptop16;
+    uncached.stage_uncached = true;
+    CHECK(!should_win_prefill_read_ahead(uncached));
+    WinPrefillReadAheadInput unknown_ram = box48;
+    unknown_ram.avail_phys_bytes = 0;
+    unknown_ram.soft_mmap = false;
+    CHECK(!should_win_prefill_read_ahead(unknown_ram));
+    unknown_ram.soft_mmap = true;
+    CHECK(should_win_prefill_read_ahead(unknown_ram));
+
+    WinPrefillReadAheadInput ov = box48;
+    ov.avail_phys_bytes = std::numeric_limits<uint64_t>::max() - 10;
+    ov.mapped_ws_bytes = 100;
+    ov.total_outside_bytes = 26 * kGiB;
+    CHECK(!should_win_prefill_read_ahead(ov));
+    ov.total_outside_bytes = std::numeric_limits<uint64_t>::max() - 10;
+    ov.headroom_bytes = 100;
+    ov.avail_phys_bytes = 28 * kGiB;
+    CHECK(should_win_prefill_read_ahead(ov));
+}
+
+void test_win_pvm_stage_policy() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    // Env parser: default OFF for unset, empty, "0", "off", "false" (ASCII CI), or invalid values.
+    CHECK(parse_win_pvm_stage_mode(nullptr) == 0);
+    CHECK(parse_win_pvm_stage_mode("") == 0);
+    CHECK(parse_win_pvm_stage_mode("0") == 0);
+    CHECK(parse_win_pvm_stage_mode("off") == 0);
+    CHECK(parse_win_pvm_stage_mode("OFF") == 0);
+    CHECK(parse_win_pvm_stage_mode("Off") == 0);
+    CHECK(parse_win_pvm_stage_mode("false") == 0);
+    CHECK(parse_win_pvm_stage_mode("FALSE") == 0);
+    CHECK(parse_win_pvm_stage_mode("False") == 0);
+    CHECK(parse_win_pvm_stage_mode("abc") == 0);
+    CHECK(parse_win_pvm_stage_mode("4") == 0);
+    CHECK(parse_win_pvm_stage_mode("-1") == 0);
+    CHECK(parse_win_pvm_stage_mode(" 1") == 0);
+    CHECK(parse_win_pvm_stage_mode("1 ") == 0);
+
+    // Valid opt-in modes.
+    CHECK(parse_win_pvm_stage_mode("1") == 1);
+    CHECK(parse_win_pvm_stage_mode("2") == 2);
+    CHECK(parse_win_pvm_stage_mode("3") == 3);
+    CHECK(parse_win_pvm_stage_mode("on") == 3);
+    CHECK(parse_win_pvm_stage_mode("ON") == 3);
+    CHECK(parse_win_pvm_stage_mode("true") == 3);
+    CHECK(parse_win_pvm_stage_mode("TRUE") == 3);
+    CHECK(parse_win_pvm_stage_mode("True") == 3);
+    CHECK(parse_win_pvm_stage_mode("auto") == 3);
+    CHECK(parse_win_pvm_stage_mode("AUTO") == 3);
+    CHECK(parse_win_pvm_stage_mode("Auto") == 3);
+
+    // Cross-layer eligibility: requires bit 2 and none of all_cached / pool_uncached / stage_uncached.
+    CHECK(!should_win_pvm_cross_layer(0, false, false, false, 8 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(1, false, false, false, 8 * kGiB, 0));
+    CHECK(should_win_pvm_cross_layer(2, false, false, false, 8 * kGiB, 0));
+    CHECK(should_win_pvm_cross_layer(3, false, false, false, 8 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(2, true, false, false, 8 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(3, false, true, false, 8 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(3, false, false, true, 8 * kGiB, 0));
+
+    // Floor is max(4 GiB, keep_floor_bytes) when avail_phys_bytes > 0.
+    CHECK(!should_win_pvm_cross_layer(2, false, false, false, 4 * kGiB - 1, 0));
+    CHECK(should_win_pvm_cross_layer(2, false, false, false, 4 * kGiB, 0));
+    CHECK(!should_win_pvm_cross_layer(2, false, false, false, 4 * kGiB - 1, 2 * kGiB));
+    CHECK(should_win_pvm_cross_layer(2, false, false, false, 4 * kGiB, 2 * kGiB));
+    CHECK(!should_win_pvm_cross_layer(3, false, false, false, 6 * kGiB - 1, 6 * kGiB));
+    CHECK(should_win_pvm_cross_layer(3, false, false, false, 6 * kGiB, 6 * kGiB));
+
+    // Unknown physical RAM (0) fails closed.
+    CHECK(!should_win_pvm_cross_layer(2, false, false, false, 0, 6 * kGiB));
+    CHECK(!should_win_pvm_cross_layer(3, false, false, false, 0, 0));
+    CHECK(!should_win_pvm_cross_layer(1, false, false, false, 0, 0));
+    CHECK(!should_win_pvm_cross_layer(2, true, false, false, 0, 0));
+}
+
+void test_coalesce_virtual_ranges() {
+    using Range = std::pair<const uint8_t*, size_t>;
+    alignas(64) uint8_t buf[1024] = {};
+    const uint8_t* base = buf;
+
+    // 1. Empty input stays empty.
+    {
+        std::vector<Range> r;
+        coalesce_virtual_ranges(r);
+        CHECK(r.empty());
+    }
+
+    // 2. Only nulls and zero-length ranges -> filtered to empty.
+    {
+        std::vector<Range> r = {{nullptr, 64}, {base, 0}, {nullptr, 0}, {base + 128, 0}};
+        coalesce_virtual_ranges(r);
+        CHECK(r.empty());
+    }
+
+    // 3. Single valid span among nulls/zeros preserved intact.
+    {
+        std::vector<Range> r = {{nullptr, 32}, {base + 16, 48}, {base + 64, 0}};
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 1 && r[0].first == base + 16 && r[0].second == 48);
+    }
+
+    // 4. Unsorted non-contiguous spans sorted ascending with gaps preserved.
+    {
+        std::vector<Range> r = {{base + 500, 64}, {base + 100, 32}, {base + 250, 40}};
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 3);
+        CHECK(r[0] == Range(base + 100, 32));
+        CHECK(r[1] == Range(base + 250, 40));
+        CHECK(r[2] == Range(base + 500, 64));
+    }
+
+    // 5. Contiguous spans (out of order) coalesce into one span.
+    {
+        std::vector<Range> r = {{base + 128, 64}, {base + 0, 64}, {base + 64, 64}};
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 1 && r[0] == Range(base + 0, 192));
+    }
+
+    // 6. Overlapping, nested, and duplicate spans coalesce cleanly without shrinking end.
+    {
+        std::vector<Range> r = {
+            {base + 200, 50},   // overlaps [100, 260) -> extends to 250 (inside)
+            {base + 100, 160},  // [100, 260)
+            {base + 100, 160},  // exact duplicate
+            {base + 120, 20},   // strictly nested
+            {base + 240, 80},   // overlaps tail -> extends to 320
+        };
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 1 && r[0] == Range(base + 100, 220));
+    }
+
+    // 7. Mixed unsorted + contiguous + overlapping + gaps + nulls/zeros.
+    {
+        std::vector<Range> r = {
+            {nullptr, 100},
+            {base + 600, 100},  // [600, 700)
+            {base + 200, 50},   // [200, 250)
+            {base + 650, 0},    // dropped
+            {base + 50, 50},    // [50, 100)
+            {base + 680, 70},   // overlaps -> [600, 750)
+            {base + 0, 50},     // contiguous with [50, 100) -> [0, 100)
+            {base + 750, 50},   // contiguous with [600, 750) -> [600, 800)
+            {base + 250, 10},   // contiguous with [200, 250) -> [200, 260)
+        };
+        coalesce_virtual_ranges(r);
+        CHECK(r.size() == 3);
+        CHECK(r[0] == Range(base + 0, 100));
+        CHECK(r[1] == Range(base + 200, 60));
+        CHECK(r[2] == Range(base + 600, 200));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -504,12 +824,16 @@ int main() {
     test_saturating_arithmetic_near_size_max();
     test_plan_pool_classes_no_wrap_or_hang();
     test_should_warm_ple_table();
+    test_pending_mapped_cold_lut_bytes();
     test_plan_unbounded_cold_pool_zero_outside();
     test_plan_unbounded_cold_pool_single_class();
     test_plan_unbounded_cold_pool_multi_class();
     test_plan_unbounded_cold_pool_edge_cases();
     test_plan_unbounded_cold_pool_near_size_max();
     test_plan_unbounded_cold_pool_bound_multi_class();
+    test_win_prefill_read_ahead_866();
+    test_win_pvm_stage_policy();
+    test_coalesce_virtual_ranges();
     if (failed) {
         std::fprintf(stderr, "poly_cold_budget_test: %d failed\n", failed);
         return 1;

@@ -1,6 +1,6 @@
 // src/poly/dense_tc.hpp - Tensor Core dense prefill GEMM dispatcher:
 //  1) W8A8 Q8_0 INT8 Tensor Core GEMM (STRATA_POLY_Q8_TC, prefill_q8_gemm.cu)
-//  2) 64x64 Thin Prefill Kernel for narrow BF16/FP16 projections (STRATA_POLY_THIN_PREFILL, Basalt 81c623d4)
+//  2) Opt-in quantized dense weight -> q8_planes INT8 TC GEMM (STRATA_POLY_DENSE_Q8_REQUANT=1, dense_q8_requant.cu)
 //  3) BF16 Tensor Core cuBLAS GEMM for large dense prefill projections (STRATA_POLY_DENSE_TC)
 //
 // Scratch buffers are allocated lazily with VRAM headroom checks and freed in end_read() so decode
@@ -9,17 +9,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
+#include <vector>
 
 namespace strata::poly {
-
-/// One weight matrix segment for DenseTc::thin_gemm() (up to 3 matrices sharing X in 1 launch).
-struct ThinSeg {
-    const uint16_t* w = nullptr;  ///< BF16 or FP16 weights [n_out, k] (16-byte aligned)
-    float* y = nullptr;           ///< FP32 output [t, ldy]
-    int n_out = 0;                ///< output rows (1 .. 256)
-    int64_t ldy = 0;              ///< output row stride in floats (0 -> n_out)
-    float scale = 1.0f;           ///< optional scalar multiplier applied in epilogue
-};
 
 class DenseTc {
 public:
@@ -33,23 +26,24 @@ public:
     /// True when STRATA_POLY_DENSE_TC is enabled (default ON on SM80+, =0 rolls back).
     static bool enabled() noexcept;
 
-    /// True when STRATA_POLY_THIN_PREFILL is enabled (opt-in default OFF; =1 enables 64x64 thin prefill kernel).
-    static bool thin_enabled() noexcept;
+    /// True when STRATA_POLY_DENSE_Q8_REQUANT=1 is enabled (opt-in default OFF; CUDA SM80+ on-the-fly
+    /// quantized dense weight -> q8_planes INT8 TC prefill GEMM for Q4_K/Q5_K/Q6_K/IQ4_XS).
+    static bool q8_requant_enabled() noexcept;
 
-    /// Test override for STRATA_POLY_THIN_PREFILL: -1 = read env, 0 = force OFF, 1 = force ON.
-    static void thin_override(int mode) noexcept;
+    /// Test override for STRATA_POLY_DENSE_Q8_REQUANT: -1 = read env, 0 = force OFF, 1 = force ON.
+    static void q8_requant_override(int mode) noexcept;
 
-    /// Maximum output rows N routed through the 64x64 thin prefill kernel.
-    static constexpr int kThinMaxN = 256;
+    /// Minimum batch size `n` routed through q8_requant (STRATA_POLY_DENSE_Q8_REQUANT_MIN_N, default min_rows(), min 32).
+    static int q8_requant_min_rows() noexcept;
+
+    /// True when q8_requant is enabled and supports `ggml_type` (Q4_K/Q5_K/Q6_K/IQ4_XS).
+    static bool is_q8_requant_type(int ggml_type) noexcept;
+
+    /// Effective q8_requant block-group size (32, 128, or 256) for `(ggml_type, n_in, n)`.
+    static int effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept;
 
     /// Minimum batch size `n` routed through DenseTc (STRATA_POLY_DENSE_TC_MIN_N, default 128).
     static int min_rows() noexcept;
-
-    /// 64x64 Thin Prefill Kernel (Basalt 81c623d4): 3-stage cp.async.cg, ldmatrix.x4, m16n8k16, 32x32/warp.
-    /// Computes Y_s = scale_s * (X * W_s^T) (+ beta * Y_s when beta == 1.0f) for 1..3 matrices sharing X.
-    /// Returns false without launching if device is not CUDA SM80+ or operands do not fit.
-    static bool thin_gemm(bool f16, const uint16_t* x, const ThinSeg* segs, int nseg,
-                          int t, int k, float beta, void* stream);
 
     /// True when this device (SM80+ CUDA) and matrix geometry/type are eligible for DenseTc.
     bool supported(int ggml_type, int n_in, int n_out, int n) const noexcept;
@@ -59,6 +53,20 @@ public:
     bool mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
              const float* x, float* y, int n, void* stream);
 
+    /// Computes BF16 router GEMM y_router = x * W_router^T while fusing the 1-row BF16 shared-expert
+    /// gate dot product y_shgate[t] = dot(x[t], w_shgate_bf16) into the f32->bf16 activation conversion pass.
+    /// Returns false without modifying outputs if unsupported or unaligned.
+    bool mul_bf16_with_shgate(void* blas, const void* w_router, int n_in, int n_out,
+                              const void* w_shgate_bf16, const float* x,
+                              float* y_router, float* y_shgate, int n, void* stream);
+
+    /// Computes BF16 router GEMM y_router = x_bf16 * W_router^T directly from already-BF16 activations
+    /// (zero f32->bf16 conversion or x_bf16_ scratch) alongside y_shgate[t] = dot(x_bf16[t], w_shgate_bf16).
+    /// Returns false without modifying outputs if unsupported or unaligned.
+    bool mul_bf16_with_shgate_bf16(void* blas, const void* w_router, int n_in, int n_out,
+                                   const void* w_shgate_bf16, const uint16_t* x_bf16,
+                                   float* y_router, float* y_shgate, int n, void* stream);
+
     /// Computes y1 = s1 * (x * W1^T) and y2 = s2 * (x * W2^T), converting/quantizing `x` once.
     /// Returns false without modifying `y1`/`y2` if either matrix is ineligible or VRAM headroom is insufficient.
     bool mul_pair(void* blas,
@@ -66,12 +74,73 @@ public:
                   int type2, const void* w2, float scale2, int n_out2,
                   int n_in, const float* x, float* y1, float* y2, int n, void* stream);
 
+    /// Fused 2-segment raw Q8_0 prefill GEMM sharing one quantized activation plane, allowing narrow
+    /// segments (`n_out1 >= 1`, `n_out2 >= 1`, e.g. unmerged gated-residual down + inject).
+    /// Returns false without modifying `y1`/`y2` if unsupported or VRAM headroom is insufficient.
+    bool mul_q8_0_pair(const void* w1, float scale1, int n_out1,
+                       const void* w2, float scale2, int n_out2,
+                       int n_in, const float* x, float* y1, float* y2, int n, void* stream);
+
     /// Fused 1..3 q8_planes prefill GEMM sharing one quantized activation plane (e.g. Q/K/V or QKV_gate + beta_alpha).
+    /// Optional `seg_bf16[0..n_seg-1]` selects Epilogue::StoreBF16 per segment (nullptr = all FP32 Store).
     bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
-                             int n_seg, int n_in, const float* x, int n, void* stream);
+                             int n_seg, int n_in, const float* x, int n, void* stream,
+                             const bool* seg_bf16 = nullptr);
+
+    /// Fused 1..3 q8_planes prefill GEMM against an already-populated `q8_act_` plane (skips quantize_f32 and
+    /// leaves `q8_act_epoch()` unchanged; lazily ensures `q8_wscale_` for any matrix without a pre-transposed scale).
+    /// Optional `seg_bf16[0..n_seg-1]` selects Epilogue::StoreBF16 per segment (nullptr = all FP32 Store).
+    bool mul_q8_planes_multi_prepared(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                                      int n_seg, int n_in, int n, void* stream,
+                                      const bool* seg_bf16 = nullptr);
+
+    /// Monotonic counter incremented on every mutation or invalidation of `q8_act_` (prepare, quantize, release).
+    uint64_t q8_act_epoch() const noexcept { return q8_act_epoch_; }
+
+    /// Reserves `q8_act_` (and `q8_wscale_` when `max_planes_n_out > 0`) for caller-populated prefill_q8 activations.
+    /// Returns `q8_act_` on success, else nullptr.
+    void* prepare_q8_act(int n, int n_in, int max_planes_n_out, void* stream) noexcept;
+
+    /// Runs W8A8 INT8 Tensor Core GEMM against an already-populated `q8_act_` plane (no re-quantization).
+    /// Supports `kTypeQ8Planes` (`n_out >= 32`, using pre-transposed scale if registered else `q8_wscale_`)
+    /// and `Q8_0` (`n_out >= 1`). Optional `row_gate` fuses per-token sigmoid scaling in the GEMM epilogue;
+    /// optional `out_bf16` writes BF16 output via Epilogue::StoreBF16.
+    bool mul_q8_prepared(int ggml_type, const void* w, float scale, int n_in, int n_out,
+                         float* y, int n, void* stream, const float* row_gate = nullptr,
+                         bool out_bf16 = false);
+
+    /// Registers a caller-owned static pre-transposed FP16 scale plane [n_in / 32][scale_plane_ld(n_out)]
+    /// (16-byte aligned) for a `kTypeQ8Planes` weight pointer so prefill GEMMs skip per-call transpose_scales().
+    /// Caller must call clear_pretransposed_scales() before freeing backing storage.
+    void register_pretransposed_scale(const void* w_planes, const uint16_t* sc_t);
+
+    /// Clears all registered pre-transposed scale pointers (non-owning).
+    void clear_pretransposed_scales() noexcept;
+
+    /// Returns true if a static pre-transposed scale plane is registered for `w_planes`.
+    bool has_pretransposed_scale(const void* w_planes) const noexcept;
+
+    /// Spec for building prefill-only grouped/per-row INT8 weight replicas (`build_prefill_grp_cache`).
+    struct PrefillGrpSpec {
+        const void* w_planes = nullptr;
+        int n_out = 0;
+        int n_in = 0;
+    };
+
+    /// Builds prefill-only grouped/per-row INT8 weight replicas in one contiguous GPU slab when
+    /// SM90+/SM120 warp-specialized BK=128 TMA INT8 prefill is enabled (original decode `q8_planes` untouched).
+    void build_prefill_grp_cache(const PrefillGrpSpec* specs, size_t count, void* stream);
+
+    /// Releases all prefill-only grouped/per-row INT8 weight slabs and clears the lookup table.
+    void clear_prefill_grp_weights() noexcept;
+
+    /// Returns true if a prefill-only grouped/per-row INT8 replica is cached for `w_planes`.
+    bool has_prefill_grp(const void* w_planes) const noexcept;
 
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
-    void note(int ggml_type, int n_in, int n_out) noexcept;
+    /// Set `can_repack_q8_planes` to false for Q8_0 matrices that are never repacked to q8_planes (e.g. output.weight)
+    /// so note() records activation width (`note_q8_in_`) without inflating transposed-scale scratch (`note_q8_sc_`).
+    void note(int ggml_type, int n_in, int n_out, bool can_repack_q8_planes = true) noexcept;
 
     /// Allocates the scratch for prompt batches of up to `max_rows` rows of the noted matrices and keeps it: called
     /// at load, before the expert cache takes the card.  Allocated lazily in each read, the scratch must find VRAM
@@ -82,19 +151,33 @@ public:
 
     /// True when any prefill scratch buffer is allocated that release() would free (not reserve()'s).
     bool has_scratch() const noexcept {
-        return !kept_ && (x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr || q8_wscale_ != nullptr);
+        return (q8_req_w_ != nullptr || q8_req_sc_ != nullptr || q8_act_grp_ != nullptr) ||
+               (q8_act_ != nullptr && q8_act_bytes_ > kept_q8_act_bytes_) ||
+               (!kept_ && (x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr ||
+                           q8_wscale_ != nullptr));
     }
+
+    /// Current allocated bytes of the Q8 activation plane and temporary requantized weight scratch (for tests).
+    size_t q8_act_bytes() const noexcept { return q8_act_bytes_; }
+    size_t q8_req_bytes() const noexcept { return q8_req_w_bytes_ + q8_req_sc_bytes_; }
 
     /// Frees lazy prefill scratch buffers (called from Engine::end_read() so decode keeps 100% VRAM).
     void release() noexcept;
 
 private:
+    size_t dynamic_q8_req_cap(size_t full_codes_bytes) const noexcept;
     bool ensure_x(size_t bytes, void* stream) noexcept;
     bool ensure_w(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act(size_t bytes, void* stream) noexcept;
+    bool ensure_q8_act_grp(size_t bytes, void* stream) noexcept;
     bool ensure_q8_wscale(size_t bytes, void* stream) noexcept;
+    bool can_alloc_q8_req(size_t w_bytes, size_t sc_bytes) const noexcept;
+    bool ensure_q8_req(size_t w_bytes, size_t sc_bytes, void* stream) noexcept;
+    bool mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
+                                 int n_in, int n_out, float* y, int n, int gsize, void* stream);
     bool mul_prepared(void* blas, int ggml_type, const void* w, float scale,
                       int n_in, int n_out, float* y, int n, void* stream);
+    const uint16_t* find_pretransposed_scale(const void* w_planes) const noexcept;
 
     bool sm80_ = false;
     bool keep_ = false;     // reserve() may keep the scratch (constructor)
@@ -110,8 +193,31 @@ private:
     size_t w_bytes_ = 0;
     void* q8_act_ = nullptr;
     size_t q8_act_bytes_ = 0;
+    uint64_t q8_act_epoch_ = 0;
+    size_t kept_q8_act_bytes_ = 0;   // baseline q8_act_bytes_ reserved for native Q8_0 (0 when none reserved)
     uint16_t* q8_wscale_ = nullptr;
     size_t q8_wscale_bytes_ = 0;
+    int8_t* q8_req_w_ = nullptr;
+    size_t q8_req_w_bytes_ = 0;
+    uint16_t* q8_req_sc_ = nullptr;
+    size_t q8_req_sc_bytes_ = 0;
+    std::unordered_map<const void*, const uint16_t*> pretransposed_scales_;
+
+    struct PrefillGrpEntry {
+        const int8_t* codes = nullptr;
+        const void* scales = nullptr;
+        int n_out = 0;
+        int n_in = 0;
+        int gsize = 0;
+    };
+    std::vector<void*> prefill_grp_slabs_;
+    std::unordered_map<const void*, PrefillGrpEntry> prefill_grp_map_;
+    void* q8_act_grp_ = nullptr;
+    size_t q8_act_grp_bytes_ = 0;
+    uint64_t q8_act_grp_epoch_ = 0;
+    int q8_act_grp_gsize_ = 0;
+    int q8_act_grp_rows_ = 0;
+    int q8_act_grp_cols_ = 0;
 };
 
 }  // namespace strata::poly

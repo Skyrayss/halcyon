@@ -1,14 +1,15 @@
 <h1 align="center">PolyStrata</h1>
 
-> **Halcyon fork** — this is a modified fork of PolyStrata aimed at running
-> Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) on an 8 GiB laptop GPU: long-agent-task
+> **Halcyon fork** — this is a modified fork of PolyStrata (`bdecedb61`) aimed at running
+> Qwen4-35B-A3B (GSQ-RCO IQ3_XXS or UD-Q2_K_XL) on an 8 GiB laptop GPU: long-agent-task
 > conversation caching (basalt respell, decode checkpoints, disk tier, age
-> pruning), expert-cache flow for 8 GiB VRAM (`release_cold_pinned`, mirror
-> spare, lock headroom), a sticky single-slot session queue, and the
-> Apache-2.0 `qwen4-sm89.patch` from appergb/Qwen4-8G-Turbo applied on top of
-> the engine. **Start here: [HALCYON.md](HALCYON.md)** (what it is, what was
-> changed, how to build and run). See also [NOTICE](NOTICE) and
-> [PATCHES.md](PATCHES.md). Model weights are not included.
+> pruning), expert-cache flow for 8 GiB VRAM (VMM-segmented slabs, RAM-copy-first
+> shedding, per-layer normalized eviction, partial pinned mirror, lock headroom), a sticky
+> single-slot session queue, in-engine vision (no sidecar; saves a 290 MiB CUDA
+> context), and elastic KV reclaim. **Start here:
+> [HALCYON.md](HALCYON.md)** (what it is, what was changed, how to build and run).
+> See also [NOTICE](NOTICE) and [PATCHES.md](PATCHES.md). Model weights are not
+> included.
 
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md) · [한국어](README.ko.md) · [Magyar](README.hu.md)

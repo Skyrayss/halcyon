@@ -344,6 +344,8 @@ public:
     bool is_using_uva() const noexcept;
     const BasinKvConfig& config() const noexcept;
     BasinKvFootprint footprint() const noexcept;
+    /// Live GPU VRAM bytes owned by this pool (0 when uninitialized).
+    uint64_t vram_bytes() const noexcept;
 
     /// Reset all layers (or one layer) to seq_len = 0, step = 0.
     void reset_all(void* main_stream = nullptr);
@@ -432,8 +434,10 @@ public:
     float* external_scores_buffer(int32_t layer) const noexcept;
 
     /// Eager asynchronous lookahead on background stream from FP32 query `[H_q, D]`.
+    /// `seq_len_back` (default 0) excludes trailing speculative rows appended after the anchor row
+    /// when computing eligible blocks and the short-context threshold `eff_seq_len <= W * B`.
     void submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream = nullptr,
-                              int32_t cap_override = -1);
+                              int32_t cap_override = -1, int32_t seq_len_back = 0);
 
     /// Asynchronous lookahead driven by an externally computed `[H_kv, max_blocks]` score plane
     /// (device memory, e.g. the model's own QSA indexer reduced onto this pool's block size).
@@ -441,7 +445,7 @@ public:
     /// they are staged asynchronously on `main_stream` into this layer's private buffer so subsequent
     /// layers on `main_stream` can never race with `bg_stream`.
     void submit_select_from_scores(int32_t layer, const float* scores_dev, void* main_stream = nullptr,
-                                   int32_t cap_override = -1);
+                                   int32_t cap_override = -1, int32_t seq_len_back = 0);
 
     /// CUDA-graph-capturable single-token decode append (requires `is_using_uva()`).
     /// If `d_pos_ptr != nullptr`, reads logical position from `*d_pos_ptr`; otherwise reads `*d_seq_len`.
@@ -451,8 +455,10 @@ public:
 
     /// CUDA-graph-capturable lookahead (requires `is_using_uva()`). Forks `bg_stream_` inside capture;
     /// caller MUST call `join_bg_in_capture(main_stream)` before `cudaStreamEndCapture`.
+    /// `seq_len_back` (default 0) subtracts trailing speculative rows from `*d_seq_len` inside the
+    /// scoring and top-k kernels so anchor lookahead can overlap after speculative rows attend.
     void submit_lookahead_graph_f32(int32_t layer, const float* q_f32, void* main_stream = nullptr,
-                                    int32_t cap_override = -1);
+                                    int32_t cap_override = -1, int32_t seq_len_back = 0);
 
     /// Conversation cache / session snapshot helpers (FP16 NHD rows on host).
     void export_rows_f16(int32_t layer, int32_t first, int32_t count,

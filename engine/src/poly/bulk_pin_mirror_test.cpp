@@ -1,0 +1,960 @@
+#include "bulk_pin_mirror.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace strata::poly;
+
+namespace {
+
+int g_fail = 0;
+
+void expect(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_fail;
+    }
+}
+
+void set_env_var(const char* name, const char* val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
+struct ScopedEnv {
+    std::string name;
+    bool had = false;
+    std::string old;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+        if (const char* cur = std::getenv(n)) {
+            had = true;
+            old = cur;
+        }
+        set_env_var(n, v);
+    }
+    ~ScopedEnv() {
+        if (had) set_env_var(name.c_str(), old.c_str());
+        else set_env_var(name.c_str(), nullptr);
+    }
+};
+
+void verify_plan_invariants(const BulkPinPlan& plan, size_t cap_bytes, int max_slabs, size_t align,
+                            const char* label) {
+    expect(plan.total_bytes <= cap_bytes, label);
+    expect((int) plan.slabs.size() <= max_slabs, label);
+
+    size_t slab_sum = 0;
+    std::vector<std::vector<std::pair<size_t, size_t>>> slab_ranges(plan.slabs.size());
+    for (size_t s = 0; s < plan.slabs.size(); ++s) {
+        expect(plan.slabs[s].bytes > 0, label);
+        expect(plan.slabs[s].bytes % align == 0, label);
+        slab_sum += plan.slabs[s].bytes;
+    }
+    expect(slab_sum == plan.total_bytes, label);
+
+    for (const BulkPinLayerPlan& lp : plan.layers) {
+        expect(!lp.experts.empty(), label);
+        expect(lp.n_cold <= lp.experts.size(), label);
+        // [0, n_cold): cold experts strictly ascending; [n_cold, size): lent experts strictly ascending.
+        for (size_t i = 1; i < lp.n_cold; ++i) {
+            expect(lp.experts[i] > lp.experts[i - 1], label);
+        }
+        for (size_t i = lp.n_cold + 1; i < lp.experts.size(); ++i) {
+            expect(lp.experts[i] > lp.experts[i - 1], label);
+        }
+        // No duplicates across cold + lent.
+        std::vector<int> all_sorted = lp.experts;
+        std::sort(all_sorted.begin(), all_sorted.end());
+        for (size_t i = 1; i < all_sorted.size(); ++i) {
+            expect(all_sorted[i] > all_sorted[i - 1], label);
+        }
+        expect(lp.gu_slab >= 0 && lp.gu_slab < (int) plan.slabs.size(), label);
+        expect(lp.d_slab >= 0 && lp.d_slab < (int) plan.slabs.size(), label);
+        expect(lp.gu_off % align == 0, label);
+        expect(lp.d_off % align == 0, label);
+
+        const size_t gu_sz = detail::bulk_pin_align_up(lp.experts.size() * lp.gu_step, align);
+        const size_t d_sz = detail::bulk_pin_align_up(lp.experts.size() * lp.d_bytes, align);
+        expect(lp.gu_off + gu_sz <= plan.slabs[(size_t) lp.gu_slab].bytes, label);
+        expect(lp.d_off + d_sz <= plan.slabs[(size_t) lp.d_slab].bytes, label);
+
+        slab_ranges[(size_t) lp.gu_slab].emplace_back(lp.gu_off, lp.gu_off + gu_sz);
+        slab_ranges[(size_t) lp.d_slab].emplace_back(lp.d_off, lp.d_off + d_sz);
+    }
+
+    for (size_t s = 0; s < slab_ranges.size(); ++s) {
+        auto& r = slab_ranges[s];
+        std::sort(r.begin(), r.end());
+        for (size_t i = 1; i < r.size(); ++i) {
+            expect(r[i].first >= r[i - 1].second, label);
+        }
+    }
+}
+
+void test_plan_iq3s_full_cold_plus_lent() {
+    // 40 layers x 163 cold experts (~8.2 GiB) + 700 lent experts (~0.9 GiB) under 10 GiB cap.
+    constexpr int kLayers = 40;
+    constexpr int kColdPerLayer = 163;
+    constexpr size_t kGuStep = 890880;   // ~870 KiB (aligned)
+    constexpr size_t kDBytes = 450560;   // ~440 KiB (~1.28 MiB/expert -> 6520 * 1.28 MiB ~= 8.15 GiB)
+    constexpr size_t kCap = size_t(10) << 30;
+
+    std::vector<BulkPinLayerInput> inputs;
+    inputs.reserve(kLayers);
+    size_t lent_left = 700;
+    for (int il = 0; il < kLayers; ++il) {
+        BulkPinLayerInput in{};
+        in.il = il;
+        in.gu_step = kGuStep;
+        in.d_bytes = kDBytes;
+        // Cold experts in descending order to verify ascending output sort.
+        for (int e = 255; e >= 256 - kColdPerLayer; --e) in.cold_experts.push_back(e);
+        const size_t n_lent = std::min<size_t>(lent_left, il < 20 ? 18 : 17);
+        for (size_t j = 0; j < n_lent; ++j) in.lent_experts.push_back((int) j);
+        lent_left -= n_lent;
+        inputs.push_back(std::move(in));
+    }
+
+    const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, kCap, 4, 4096);
+    verify_plan_invariants(plan, kCap, 4, 4096, "IQ3_S plan invariants");
+    expect(plan.n_cold_included == (size_t) (kLayers * kColdPerLayer), "IQ3_S: 100% cold included");
+    expect(plan.n_lent_included == 700, "IQ3_S: all 700 lent included");
+    expect(plan.layers.size() == kLayers, "IQ3_S: all 40 layers present");
+    expect(plan.slabs.size() == 4, "IQ3_S: ~9 GiB packs into 4 slabs");
+
+    size_t min_slab = plan.slabs[0].bytes, max_slab = plan.slabs[0].bytes;
+    for (const auto& s : plan.slabs) {
+        min_slab = std::min(min_slab, s.bytes);
+        max_slab = std::max(max_slab, s.bytes);
+    }
+    expect(max_slab - min_slab < (size_t(512) << 20), "IQ3_S: slabs reasonably balanced");
+}
+
+void test_plan_nvfp4_proportional_cap() {
+    // 40 layers x 170 cold experts (~12.5 GiB) under 10 GiB cap -> proportionally capped <= 10 GiB.
+    constexpr int kLayers = 40;
+    constexpr int kColdPerLayer = 170;
+    constexpr size_t kGuStep = 1310720;   // 1.25 MiB
+    constexpr size_t kDBytes = 655360;    // 0.625 MiB (total = 1.875 MiB/expert -> 6800 * 1.875 MiB = 12.45 GiB)
+    constexpr size_t kCap = size_t(10) << 30;
+
+    std::vector<BulkPinLayerInput> inputs;
+    inputs.reserve(kLayers);
+    for (int il = 0; il < kLayers; ++il) {
+        BulkPinLayerInput in{};
+        in.il = il;
+        in.gu_step = kGuStep;
+        in.d_bytes = kDBytes;
+        for (int e = 0; e < kColdPerLayer; ++e) in.cold_experts.push_back(e);
+        for (int e = 200; e < 210; ++e) in.lent_experts.push_back(e);
+        inputs.push_back(std::move(in));
+    }
+
+    const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, kCap, 4, 4096);
+    verify_plan_invariants(plan, kCap, 4, 4096, "NVFP4 plan invariants");
+    expect(plan.total_bytes <= kCap, "NVFP4: strictly <= 10 GiB cap");
+    expect(plan.total_bytes > (kCap * 98) / 100, "NVFP4: high cap utilization");
+    expect(plan.n_lent_included == 0, "NVFP4: no lent included when cold exceeds cap");
+    expect(plan.layers.size() == kLayers, "NVFP4: all 40 layers receive proportional share");
+
+    size_t min_cnt = plan.layers[0].experts.size();
+    size_t max_cnt = plan.layers[0].experts.size();
+    for (const auto& lp : plan.layers) {
+        min_cnt = std::min(min_cnt, lp.experts.size());
+        max_cnt = std::max(max_cnt, lp.experts.size());
+    }
+    expect(min_cnt >= 130 && max_cnt <= 140, "NVFP4: ~80% per-layer coverage");
+    expect(max_cnt - min_cnt <= 1, "NVFP4: balanced per-layer counts");
+}
+
+void test_plan_dedup_and_edge_cases() {
+    // Deduplicate lent overlapping cold, duplicate cold, and negative sentinel IDs.
+    BulkPinLayerInput in{};
+    in.il = 3;
+    in.gu_step = 4096;
+    in.d_bytes = 2048;
+    in.cold_experts = {10, 5, 10, -1, 2};
+    in.lent_experts = {5, 7, 2, 7, -3, 1};
+
+    const BulkPinPlan plan = plan_bulk_pin_mirror({in}, size_t(1) << 20, 4, 4096);
+    verify_plan_invariants(plan, size_t(1) << 20, 4, 4096, "dedup plan invariants");
+    expect(plan.n_cold_included == 3, "dedup: 3 unique cold experts");
+    expect(plan.n_lent_included == 2, "dedup: 2 unique non-overlapping lent experts");
+    expect(plan.layers.size() == 1, "dedup: 1 layer");
+    expect(plan.layers[0].n_cold == 3, "dedup: n_cold == 3");
+    const std::vector<int> expected = {2, 5, 10, 1, 7};
+    expect(plan.layers[0].experts == expected, "dedup: cold ascending block followed by lent ascending block");
+
+    // Tiny cap where 0 experts fit -> clean empty plan.
+    const BulkPinPlan empty = plan_bulk_pin_mirror({in}, 4096, 4, 4096);   // 1 expert needs 4096 + 4096 = 8192B
+    expect(empty.total_bytes == 0, "tiny cap: total_bytes == 0");
+    expect(empty.slabs.empty(), "tiny cap: slabs empty");
+    expect(empty.layers.empty(), "tiny cap: layers empty");
+    expect(empty.n_cold_included == 0 && empty.n_lent_included == 0, "tiny cap: zero experts included");
+
+    // Exact 1-expert cap fits 1 expert cleanly.
+    const BulkPinPlan one = plan_bulk_pin_mirror({in}, 8192, 4, 4096);
+    verify_plan_invariants(one, 8192, 4, 4096, "1-expert cap invariants");
+    expect(one.n_cold_included == 1 && one.n_lent_included == 0, "1-expert cap: exactly 1 cold expert");
+    expect(one.total_bytes == 8192, "1-expert cap: exact aligned size");
+}
+
+void test_coalesce_runs() {
+    constexpr int kNExpert = 256;
+    constexpr int kColdCount = 163;
+    constexpr size_t kStride = 1024;
+    std::vector<uint8_t> backing((size_t) kColdCount * kStride, 0);
+
+    // Populate 163 cold experts (IDs 0..162) contiguously in backing.
+    std::vector<const uint8_t*> ptrs(kNExpert, nullptr);
+    std::vector<int32_t> all_cold;
+    all_cold.reserve(kColdCount);
+    for (int e = 0; e < kColdCount; ++e) {
+        ptrs[(size_t) e] = backing.data() + (size_t) e * kStride;
+        all_cold.push_back(e);
+    }
+
+    std::vector<BulkPinDmaRun> runs;
+    std::vector<int> missing;
+
+    // 1. All 163 cold experts in ascending order -> 1 single run, 0 missing.
+    coalesce_bulk_pin_runs(all_cold.data(), (int) all_cold.size(), kStride, ptrs.data(), kNExpert, runs, &missing);
+    expect(runs.size() == 1, "coalesce all 163: 1 run");
+    expect(runs[0].j0 == 0 && runs[0].count == kColdCount && runs[0].src == backing.data(),
+           "coalesce all 163: exact run span and src");
+    expect(missing.empty(), "coalesce all 163: no missing");
+
+    // 2a. 1 resident expert skipped from requested list mid-run (e.g. expert 80 promoted to VRAM) -> 2 runs.
+    std::vector<int32_t> skip_one;
+    for (int e = 0; e < kColdCount; ++e)
+        if (e != 80) skip_one.push_back(e);
+    coalesce_bulk_pin_runs(skip_one.data(), (int) skip_one.size(), kStride, ptrs.data(), kNExpert, runs, &missing);
+    expect(runs.size() == 2, "coalesce skipped resident: 2 runs");
+    expect(runs[0].j0 == 0 && runs[0].count == 80 && runs[0].src == backing.data(), "coalesce skipped: run 0");
+    expect(runs[1].j0 == 80 && runs[1].count == kColdCount - 81 && runs[1].src == backing.data() + 81 * kStride,
+           "coalesce skipped: run 1");
+    expect(missing.empty(), "coalesce skipped: no missing");
+
+    // 2b. 1 unpinned (newly evicted resident) expert inserted mid-list -> 2 runs + 1 missing.
+    std::vector<int32_t> with_unpinned = all_cold;
+    with_unpinned[80] = 200;   // expert 200 is not in bulk_pin_
+    coalesce_bulk_pin_runs(with_unpinned.data(), (int) with_unpinned.size(), kStride, ptrs.data(), kNExpert, runs,
+                           &missing);
+    expect(runs.size() == 2, "coalesce mid unpinned: 2 runs");
+    expect(runs[0].j0 == 0 && runs[0].count == 80 && runs[0].src == backing.data(), "coalesce mid unpinned: run 0");
+    expect(runs[1].j0 == 81 && runs[1].count == kColdCount - 81 && runs[1].src == backing.data() + 81 * kStride,
+           "coalesce mid unpinned: run 1");
+    expect(missing.size() == 1 && missing[0] == 80, "coalesce mid unpinned: missing index 80");
+
+    // 3. Mix of pinned, unpinned, non-contiguous, and out-of-range sentinel expert IDs.
+    const int32_t mixed[] = {-1, 0, 1, 200, 10, 11, 256, 5, 100000, 12};
+    coalesce_bulk_pin_runs(mixed, 10, kStride, ptrs.data(), kNExpert, runs, &missing);
+    expect(runs.size() == 4, "coalesce mixed: 4 runs");
+    expect(runs[0].j0 == 1 && runs[0].count == 2 && runs[0].src == backing.data() + 0 * kStride, "mixed run 0");
+    expect(runs[1].j0 == 4 && runs[1].count == 2 && runs[1].src == backing.data() + 10 * kStride, "mixed run 1");
+    expect(runs[2].j0 == 7 && runs[2].count == 1 && runs[2].src == backing.data() + 5 * kStride, "mixed run 2");
+    expect(runs[3].j0 == 9 && runs[3].count == 1 && runs[3].src == backing.data() + 12 * kStride, "mixed run 3");
+    const std::vector<int> exp_missing = {0, 3, 6, 8};
+    expect(missing == exp_missing, "coalesce mixed: exact missing indices incl. OOB sentinels");
+
+    // 4. missing_out == nullptr works safely.
+    coalesce_bulk_pin_runs(mixed, 10, kStride, ptrs.data(), kNExpert, runs, nullptr);
+    expect(runs.size() == 4, "coalesce nullptr missing_out: 4 runs");
+
+    // 5. BulkPinMirror helper bounds checks.
+    BulkPinMirror bm{};
+    expect(bm.empty(), "empty mirror reports empty");
+    expect(bm.gu(0, 0) == nullptr && bm.d(0, 0) == nullptr && !bm.has(0, 0), "empty mirror lookups return null/false");
+    bm.n_layer = 2;
+    bm.n_expert = 4;
+    bm.slabs.push_back({backing.data(), backing.size(), false, false});
+    bm.gu_of.assign(8, nullptr);
+    bm.d_of.assign(8, nullptr);
+    bm.gu_of[1 * 4 + 2] = backing.data();
+    bm.d_of[1 * 4 + 2] = backing.data() + 64;
+    expect(!bm.empty(), "populated mirror non-empty");
+    expect(bm.has(1, 2) && bm.gu(1, 2) == backing.data() && bm.d(1, 2) == backing.data() + 64, "valid lookup");
+    expect(!bm.has(-1, 2) && !bm.has(2, 0) && !bm.has(1, -1) && !bm.has(1, 4), "OOB lookups safe");
+    expect(bm.gu_layer(-1) == nullptr && bm.gu_layer(2) == nullptr && bm.gu_layer(1) == bm.gu_of.data() + 4,
+           "layer pointer lookup");
+}
+
+void test_cold_lent_non_interleaving_and_ptr_sort() {
+    // Interleaved cold (163 experts) and lent (20 experts) across expert IDs 0..255.
+    constexpr int kNExpert = 256;
+    constexpr size_t kGuStep = 8192;
+    constexpr size_t kDBytes = 4096;
+
+    BulkPinLayerInput in{};
+    in.il = 0;
+    in.gu_step = kGuStep;
+    in.d_bytes = kDBytes;
+    std::vector<int32_t> cold_ids;
+    std::vector<int32_t> lent_ids;
+    for (int e = 0; e < kNExpert; ++e) {
+        if ((e % 12) == 3 && lent_ids.size() < 20) {
+            in.lent_experts.push_back(e);
+            lent_ids.push_back(e);
+        } else if (cold_ids.size() < 163) {
+            in.cold_experts.push_back(e);
+            cold_ids.push_back(e);
+        }
+    }
+    expect(cold_ids.size() == 163 && lent_ids.size() == 20, "interleaved setup: 163 cold + 20 lent");
+
+    // Reverse input order to verify separate ascending sorts.
+    std::reverse(in.cold_experts.begin(), in.cold_experts.end());
+    std::reverse(in.lent_experts.begin(), in.lent_experts.end());
+
+    const BulkPinPlan plan = plan_bulk_pin_mirror({in}, size_t(16) << 20, 4, 4096);
+    verify_plan_invariants(plan, size_t(16) << 20, 4, 4096, "non-interleaved cold+lent plan");
+    expect(plan.layers.size() == 1 && plan.layers[0].n_cold == 163 && plan.layers[0].experts.size() == 183,
+           "non-interleaved: 163 cold followed by 20 lent");
+
+    // Materialize synthetic slab pointers matching build_mirror().
+    const BulkPinLayerPlan& lp = plan.layers[0];
+    std::vector<std::vector<uint8_t>> slab_mem(plan.slabs.size());
+    for (size_t s = 0; s < plan.slabs.size(); ++s) slab_mem[s].resize(plan.slabs[s].bytes, 0);
+    std::vector<const uint8_t*> gu_ptrs(kNExpert, nullptr);
+    std::vector<const uint8_t*> d_ptrs(kNExpert, nullptr);
+    for (size_t pos = 0; pos < lp.experts.size(); ++pos) {
+        const size_t e = (size_t) lp.experts[pos];
+        gu_ptrs[e] = slab_mem[(size_t) lp.gu_slab].data() + lp.gu_off + pos * lp.gu_step;
+        d_ptrs[e] = slab_mem[(size_t) lp.d_slab].data() + lp.d_off + pos * lp.d_bytes;
+    }
+
+    // (a) Staging all 163 cold experts (with 20 resident lent experts interleaved in ID space) -> 1 SINGLE RUN!
+    std::vector<BulkPinDmaRun> gu_runs, d_runs;
+    std::vector<int> missing;
+    coalesce_bulk_pin_runs(cold_ids.data(), (int) cold_ids.size(), kGuStep, gu_ptrs.data(), kNExpert, gu_runs,
+                           &missing);
+    coalesce_bulk_pin_runs(cold_ids.data(), (int) cold_ids.size(), kDBytes, d_ptrs.data(), kNExpert, d_runs, nullptr);
+    expect(gu_runs.size() == 1 && gu_runs[0].count == 163 && missing.empty(),
+           "non-interleaved cold-only [gu]: collapses to 1 single run");
+    expect(d_runs.size() == 1 && d_runs[0].count == 163,
+           "non-interleaved cold-only [d]: collapses to 1 single run");
+
+    // (b) Mixed cold + contiguous evicted lent slice (lent[5..15)) + 2 unpinned experts, initially sorted by expert ID.
+    std::vector<int32_t> mixed = cold_ids;
+    for (size_t i = 5; i < 15; ++i) mixed.push_back(lent_ids[i]);
+    // Pick 2 unpinned resident experts (not in cold or lent).
+    int unpinned_added = 0;
+    for (int e = 0; e < kNExpert && unpinned_added < 2; ++e) {
+        if (gu_ptrs[(size_t) e] == nullptr) {
+            mixed.push_back(e);
+            ++unpinned_added;
+        }
+    }
+    expect(unpinned_added == 2, "found 2 unpinned experts");
+    std::sort(mixed.begin(), mixed.end());   // mixed expert-ID order (interleaves cold, lent, and unpinned)
+
+    // Sorting by [gu] pointer puts cold block first (1 run), evicted lent slice second (1 run), unpinned last.
+    sort_experts_by_bulk_pin_ptr(mixed.data(), mixed.data() + mixed.size(), gu_ptrs.data(), kNExpert);
+    coalesce_bulk_pin_runs(mixed.data(), (int) mixed.size(), kGuStep, gu_ptrs.data(), kNExpert, gu_runs, &missing);
+    coalesce_bulk_pin_runs(mixed.data(), (int) mixed.size(), kDBytes, d_ptrs.data(), kNExpert, d_runs, nullptr);
+    expect(gu_runs.size() == 2, "ptr-sorted cold + evicted lent slice [gu]: <= 2 runs");
+    expect(gu_runs[0].j0 == 0 && gu_runs[0].count == 163, "ptr-sorted [gu] run 0 is all 163 cold experts");
+    expect(gu_runs[1].j0 == 163 && gu_runs[1].count == 10, "ptr-sorted [gu] run 1 is all 10 evicted lent experts");
+    expect(d_runs.size() == 2 && d_runs[0].count == 163 && d_runs[1].count == 10,
+           "ptr-sorted [d] matches [gu] with 2 contiguous runs");
+    expect(missing.size() == 2 && missing[0] == 173 && missing[1] == 174,
+           "ptr-sorted unpinned experts placed cleanly at tail without splitting pinned runs");
+
+    // (c) All cold + all 20 lent evicted -> ptr sort merges into 1 SINGLE RUN across both blocks!
+    std::vector<int32_t> all_both = cold_ids;
+    all_both.insert(all_both.end(), lent_ids.begin(), lent_ids.end());
+    std::sort(all_both.begin(), all_both.end());
+    sort_experts_by_bulk_pin_ptr(all_both.data(), all_both.data() + all_both.size(), gu_ptrs.data(), kNExpert);
+    coalesce_bulk_pin_runs(all_both.data(), (int) all_both.size(), kGuStep, gu_ptrs.data(), kNExpert, gu_runs,
+                           &missing);
+    expect(gu_runs.size() == 1 && gu_runs[0].count == 183 && missing.empty(),
+           "ptr-sorted all cold + all lent: merges into 1 single run");
+}
+
+void test_cap_and_env() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+
+    // 32 GiB Windows idle (24 GiB avail): min(8704 MiB, 27% of 32 GiB, avail - reserve) == 8704 MiB (8.5 GiB).
+    const size_t win32_idle = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 24 * kGiB, false, true, 0);
+    expect(win32_idle == 8704 * kMiB, "Windows 32 GiB idle (24 GiB avail) auto cap == 8.5 GiB (8704 MiB)");
+    const size_t win32_idle_ple = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 24 * kGiB, true, true, 0);
+    expect(win32_idle_ple == 8704 * kMiB, "Windows 32 GiB idle (24 GiB avail, ple_direct) auto cap == 8.5 GiB");
+
+    // 32 GiB Windows busy (10 GiB avail): bounded by avail - (ple_direct ? 4 GiB : 6 GiB).
+    const size_t win32_busy_no_ple = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 10 * kGiB, false, true, 0);
+    const size_t win32_busy_ple = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 10 * kGiB, true, true, 0);
+    expect(win32_busy_no_ple == 4 * kGiB, "Windows 32 GiB busy (10 GiB avail, !ple_direct) == 4 GiB");
+    expect(win32_busy_ple == 6 * kGiB, "Windows 32 GiB busy (10 GiB avail, ple_direct) == 6 GiB");
+
+    // 32 GiB Windows starved (3 GiB avail < reserve): cleanly caps to 0.
+    const size_t win32_starved = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 3 * kGiB, true, true, 0);
+    expect(win32_starved == 0, "Windows 32 GiB starved (3 GiB avail) == 0");
+
+    // 64 GiB Windows: hard-capped at 8704 MiB (8.5 GiB WDDM cliff guard).
+    const size_t win64 = bulk_pin_mirror_cap_bytes_for(64 * kGiB, 48 * kGiB, false, true, 0);
+    expect(win64 == 8704 * kMiB, "Windows 64 GiB hard-capped at 8.5 GiB");
+
+    // 16 GiB Windows (12 GiB avail): 27% of 16 GiB (~4.32 GiB) < 6 GiB headroom and < 8.5 GiB.
+    const size_t win16 = bulk_pin_mirror_cap_bytes_for(16 * kGiB, 12 * kGiB, false, true, 0);
+    expect(win16 > 4 * kGiB && win16 < 5 * kGiB, "Windows 16 GiB auto cap == 27% (~4.32 GiB)");
+
+    // 8300 MiB (> 8 GiB) Windows with unknown avail (0): fallback reserve check against total_ram_bytes.
+    const size_t win8_3_no_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8300) * kMiB, 0, false, true, 0);
+    const size_t win8_3_ple = bulk_pin_mirror_cap_bytes_for(uint64_t(8300) * kMiB, 0, true, true, 0);
+    expect(win8_3_no_ple < win8_3_ple, "Windows fallback reserve relaxes from 6 GiB to 4 GiB when ple_direct");
+
+    // Linux 64 GiB total, 30 GiB avail -> min(15 GiB, 32 GiB) = 15 GiB.
+    const size_t lin64 = bulk_pin_mirror_cap_bytes_for(64 * kGiB, 30 * kGiB, false, false, 0);
+    expect(lin64 == 15 * kGiB, "Linux cap == min(avail/2, total*50/100)");
+
+    // Explicit env override via STRATA_POLY_BULK_PIN_CAP_MIB remains unrestricted (e.g. 4096 MiB and 10240 MiB).
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "4096");
+        expect(bulk_pin_mirror_cap_mib_env() == 4096, "STRATA_POLY_BULK_PIN_CAP_MIB=4096 parses to 4096");
+        expect(bulk_pin_mirror_cap_bytes(32 * kGiB, 24 * kGiB, false) == 4096 * kMiB,
+               "STRATA_POLY_BULK_PIN_CAP_MIB=4096 overrides auto cap");
+    }
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "10240");
+        expect(bulk_pin_mirror_cap_bytes(32 * kGiB, 24 * kGiB, false) == 10240 * kMiB,
+               "STRATA_POLY_BULK_PIN_CAP_MIB=10240 overrides above 8.5 GiB auto cap");
+    }
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "0");
+        expect(bulk_pin_mirror_cap_mib_env() == 0, "STRATA_POLY_BULK_PIN_CAP_MIB=0 parses to 0 (auto)");
+        const size_t auto_cap = bulk_pin_mirror_cap_bytes(32 * kGiB, 24 * kGiB, false);
+        expect(auto_cap > 0, "STRATA_POLY_BULK_PIN_CAP_MIB=0 uses auto cap");
+    }
+    for (const char* bad : {"-512", " -512", "+512", " 4096", "4096abc", "99999999999999999999999999", ""}) {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", bad);
+        expect(bulk_pin_mirror_cap_mib_env() == 0, "invalid/whitespace/sign/overflow CAP_MIB returns 0");
+    }
+
+    // 64 KiB OS page alignment (e.g. ARM64 Linux 64 KiB page kernel) stays aligned across slabs & planes.
+    {
+        BulkPinLayerInput in{};
+        in.il = 0;
+        in.gu_step = 12288;
+        in.d_bytes = 6144;
+        in.cold_experts = {0, 1, 2, 3, 4};
+        const BulkPinPlan p64 = plan_bulk_pin_mirror({in}, size_t(1) << 20, 4, 65536);
+        verify_plan_invariants(p64, size_t(1) << 20, 4, 65536, "64 KiB page alignment invariants");
+        expect(p64.n_cold_included == 5 && p64.total_bytes == 2 * 65536, "64 KiB alignment packs gu + d cleanly");
+    }
+
+    // Default-OFF env switch STRATA_POLY_BULK_PIN_MIRROR.
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_MIRROR", nullptr);
+        expect(!bulk_pin_mirror_enabled(), "STRATA_POLY_BULK_PIN_MIRROR unset -> false");
+    }
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_MIRROR", "0");
+        expect(!bulk_pin_mirror_enabled(), "STRATA_POLY_BULK_PIN_MIRROR=0 -> false");
+    }
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_MIRROR", "10");
+        expect(!bulk_pin_mirror_enabled(), "STRATA_POLY_BULK_PIN_MIRROR=10 -> false");
+    }
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_MIRROR", "1");
+        expect(bulk_pin_mirror_enabled(), "STRATA_POLY_BULK_PIN_MIRROR=1 -> true");
+    }
+}
+
+void test_plan_max_slabs_8_and_keep_prefix() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kGiB = size_t(1) << 30;
+    constexpr int kLayers = 40;
+    constexpr size_t kGuStep = 1310720;   // 1.25 MiB
+    constexpr size_t kDBytes = 655360;    // 0.625 MiB (1.875 MiB/expert)
+
+    // 1. 14200 MiB (~13.87 GiB) with max_slabs = 8 packs into 8 balanced ~1.73 GiB slabs (1.5 GiB target unit).
+    std::vector<BulkPinLayerInput> inputs14;
+    inputs14.reserve(kLayers);
+    for (int il = 0; il < kLayers; ++il) {
+        BulkPinLayerInput in{};
+        in.il = il;
+        in.gu_step = kGuStep;
+        in.d_bytes = kDBytes;
+        for (int e = 0; e < 200; ++e) in.cold_experts.push_back(e);
+        inputs14.push_back(std::move(in));
+    }
+    const size_t cap14 = size_t(14200) * kMiB;
+    const BulkPinPlan plan8 = plan_bulk_pin_mirror(inputs14, cap14, 8, 4096);
+    verify_plan_invariants(plan8, cap14, 8, 4096, "max_slabs=8 14200 MiB invariants");
+    expect(plan8.slabs.size() == 8, "max_slabs=8: 13.87 GiB packs into 8 slabs");
+    size_t min_slab = plan8.slabs[0].bytes;
+    size_t max_slab = plan8.slabs[0].bytes;
+    for (const auto& s : plan8.slabs) {
+        min_slab = std::min(min_slab, s.bytes);
+        max_slab = std::max(max_slab, s.bytes);
+    }
+    expect(min_slab > size_t(1400) * kMiB && max_slab < 2 * kGiB,
+           "max_slabs=8: each 13.87 GiB slab stays ~1.5-1.9 GiB");
+    expect(max_slab - min_slab < size_t(512) * kMiB, "max_slabs=8: slabs reasonably balanced");
+
+    // 2. 8.5 GiB packs into 6 slabs (~1.42 GiB each) with max_slabs = 8 vs 4 slabs (~2.13 GiB) with default max_slabs = 4.
+    const size_t cap85 = size_t(8704) * kMiB;
+    const BulkPinPlan plan8_85 = plan_bulk_pin_mirror(inputs14, cap85, 8, 4096);
+    const BulkPinPlan plan4_85 = plan_bulk_pin_mirror(inputs14, cap85, 4, 4096);
+    verify_plan_invariants(plan8_85, cap85, 8, 4096, "max_slabs=8 8.5 GiB invariants");
+    verify_plan_invariants(plan4_85, cap85, 4, 4096, "max_slabs=4 8.5 GiB invariants");
+    expect(plan8_85.slabs.size() == 6, "max_slabs=8: 8.5 GiB packs into 6 slabs (~1.5 GiB target)");
+    expect(plan4_85.slabs.size() == 4, "max_slabs=4: 8.5 GiB retains 4-slab (~2.5 GiB target) packing");
+
+    // 3. plan_bulk_pin_keep_prefix across every prefix of the 8-slab plan (including s=0, s=6/8, full, and s>slabs).
+    size_t kept_cold = 999;
+    size_t kept_lent = 999;
+    size_t used_slabs = 999;
+    expect(plan_bulk_pin_keep_prefix(plan8, 0, kept_cold, kept_lent, &used_slabs) == 0 && kept_cold == 0 &&
+               kept_lent == 0 && used_slabs == 0,
+           "keep_prefix(0): 0 bytes, 0 experts, and 0 used slabs");
+    for (size_t s = 1; s <= plan8.slabs.size() + 2; ++s) {
+        const size_t eff_s = std::min<size_t>(s, plan8.slabs.size());
+        size_t exp_cold = 0;
+        size_t exp_lent = 0;
+        size_t exp_used_slabs = 0;
+        for (const BulkPinLayerPlan& lp : plan8.layers) {
+            const bool ok = lp.gu_slab >= 0 && (size_t) lp.gu_slab < eff_s && lp.d_slab >= 0 &&
+                            (size_t) lp.d_slab < eff_s;
+            expect(bulk_pin_layer_registered(lp, eff_s) == ok, "bulk_pin_layer_registered matches slab bounds");
+            if (ok) {
+                exp_cold += lp.n_cold;
+                exp_lent += lp.experts.size() - lp.n_cold;
+                const size_t hi = (size_t) std::max(lp.gu_slab, lp.d_slab) + 1;
+                if (hi > exp_used_slabs) exp_used_slabs = hi;
+            }
+        }
+        size_t exp_bytes = 0;
+        for (size_t i = 0; i < exp_used_slabs; ++i) exp_bytes += plan8.slabs[i].bytes;
+        const size_t got_bytes = plan_bulk_pin_keep_prefix(plan8, s, kept_cold, kept_lent, &used_slabs);
+        expect(got_bytes == exp_bytes && kept_cold == exp_cold && kept_lent == exp_lent && used_slabs == exp_used_slabs,
+               "keep_prefix: exact kept bytes, used_slabs, and cold/lent counts");
+    }
+    const size_t kept6_bytes = plan_bulk_pin_keep_prefix(plan8, 6, kept_cold, kept_lent, &used_slabs);
+    expect(kept6_bytes > 9 * kGiB && kept6_bytes < 11 * kGiB && used_slabs == 6,
+           "keep_prefix(6/8): retains ~10.4 GiB across 6 used slabs");
+    expect(kept_cold * 100 >= plan8.n_cold_included * 68, "keep_prefix(6/8): retains ~70-75% of experts");
+
+    // 4. Explicit straddling layers where gu_slab == s - 1 and d_slab == s are cleanly excluded.
+    BulkPinPlan straddle{};
+    straddle.slabs = {{1 * kMiB}, {2 * kMiB}, {4 * kMiB}};
+    straddle.total_bytes = 7 * kMiB;
+    auto make_layer = [](int il, size_t n_cold, size_t n_lent, int gu_slab, int d_slab) {
+        BulkPinLayerPlan lp{};
+        lp.il = il;
+        lp.gu_step = 4096;
+        lp.d_bytes = 4096;
+        lp.n_cold = n_cold;
+        for (size_t i = 0; i < n_cold + n_lent; ++i) lp.experts.push_back((int) i);
+        lp.gu_slab = gu_slab;
+        lp.d_slab = d_slab;
+        return lp;
+    };
+    straddle.layers.push_back(make_layer(0, 5, 2, 0, 0));    // fully in slab 0
+    straddle.layers.push_back(make_layer(1, 6, 1, 0, 1));    // straddles slab 0 -> 1
+    straddle.layers.push_back(make_layer(2, 4, 3, 1, 1));    // fully in slab 1
+    straddle.layers.push_back(make_layer(3, 7, 0, 1, 2));    // straddles slab 1 -> 2
+    straddle.n_cold_included = 22;
+    straddle.n_lent_included = 6;
+
+    expect(bulk_pin_layer_registered(straddle.layers[0], 1), "straddle s=1: layer 0 registered");
+    expect(!bulk_pin_layer_registered(straddle.layers[1], 1), "straddle s=1: gu=0/d=1 excluded");
+    expect(!bulk_pin_layer_registered(straddle.layers[2], 1), "straddle s=1: layer 2 excluded");
+    expect(plan_bulk_pin_keep_prefix(straddle, 1, kept_cold, kept_lent) == 1 * kMiB && kept_cold == 5 && kept_lent == 2,
+           "straddle s=1: keeps only slab 0 and layer 0 (excludes gu=0/d=1 straddler)");
+
+    expect(bulk_pin_layer_registered(straddle.layers[1], 2), "straddle s=2: gu=0/d=1 included");
+    expect(bulk_pin_layer_registered(straddle.layers[2], 2), "straddle s=2: layer 2 included");
+    expect(!bulk_pin_layer_registered(straddle.layers[3], 2), "straddle s=2: gu=1/d=2 excluded");
+    expect(plan_bulk_pin_keep_prefix(straddle, 2, kept_cold, kept_lent) == 3 * kMiB && kept_cold == 15 &&
+               kept_lent == 6,
+           "straddle s=2: keeps slabs 0..1 and layers 0..2 (excludes gu=1/d=2 straddler)");
+
+    expect(plan_bulk_pin_keep_prefix(straddle, 3, kept_cold, kept_lent) == 7 * kMiB && kept_cold == 22 &&
+               kept_lent == 6,
+           "straddle s=3: keeps all slabs and all layers");
+
+    BulkPinLayerPlan invalid_neg = make_layer(9, 1, 0, -1, 0);
+    expect(!bulk_pin_layer_registered(invalid_neg, 3), "negative gu_slab rejected");
+    invalid_neg.gu_slab = 0;
+    invalid_neg.d_slab = -1;
+    expect(!bulk_pin_layer_registered(invalid_neg, 3), "negative d_slab rejected");
+
+    // 5. 0-surviving-layers guard: 1 large layer whose [gu] lands on slab 0 and [d] lands on slab 1.
+    BulkPinLayerInput single{};
+    single.il = 0;
+    single.gu_step = 20 * kMiB;
+    single.d_bytes = 10 * kMiB;
+    for (int e = 0; e < 100; ++e) single.cold_experts.push_back(e);   // gu=2000 MiB, d=1000 MiB -> 2 slabs at 1.5 GiB unit
+    const BulkPinPlan single_plan = plan_bulk_pin_mirror({single}, 4 * kGiB, 8, 4096);
+    verify_plan_invariants(single_plan, 4 * kGiB, 8, 4096, "single-layer straddle invariants");
+    expect(single_plan.slabs.size() == 2 && single_plan.layers.size() == 1 && single_plan.layers[0].gu_slab == 0 &&
+               single_plan.layers[0].d_slab == 1,
+           "single-layer straddle: gu on slab 0, d on slab 1");
+    expect(plan_bulk_pin_keep_prefix(single_plan, 1, kept_cold, kept_lent, &used_slabs) == 0 && kept_cold == 0 &&
+               kept_lent == 0 && used_slabs == 0,
+           "single-layer straddle s=1: 0 surviving layers returns 0 bytes, 0 experts, 0 used slabs");
+    expect(plan_bulk_pin_keep_prefix(single_plan, 2, kept_cold, kept_lent, &used_slabs) == single_plan.total_bytes &&
+               kept_cold == 100 && kept_lent == 0 && used_slabs == 2,
+           "single-layer straddle s=2: full plan survives across 2 slabs");
+
+    // 6. Unused trailing slab trimming when excluding a straddling layer leaves the last registered slab idle.
+    {
+        // Synthetic case: slab 0 holds layer 0, slab 1 holds only layer 1's [gu] (its [d] is on slab 2).
+        BulkPinPlan trailing{};
+        trailing.slabs = {{1 * kMiB}, {2 * kMiB}, {4 * kMiB}};
+        trailing.total_bytes = 7 * kMiB;
+        trailing.layers.push_back(make_layer(0, 8, 2, 0, 0));
+        trailing.layers.push_back(make_layer(1, 9, 1, 1, 2));
+        trailing.n_cold_included = 17;
+        trailing.n_lent_included = 3;
+
+        const size_t bytes_s2 = plan_bulk_pin_keep_prefix(trailing, 2, kept_cold, kept_lent, &used_slabs);
+        expect(used_slabs == 1 && bytes_s2 == 1 * kMiB && kept_cold == 8 && kept_lent == 2,
+               "trailing idle slab trimmed: s=2 drops unused slab 1 and keeps only slab 0 (1 MiB)");
+        const size_t bytes_s3 = plan_bulk_pin_keep_prefix(trailing, 3, kept_cold, kept_lent, &used_slabs);
+        expect(used_slabs == 3 && bytes_s3 == 7 * kMiB && kept_cold == 17 && kept_lent == 3,
+               "trailing idle slab s=3: full plan uses all 3 slabs");
+    }
+    {
+        // Real planner case: layer 0 fits wholly in slab 0 (1400 MiB); layer 1 straddles slab 1 (2000 MiB) -> slab 2 (1000 MiB).
+        BulkPinLayerInput l0{};
+        l0.il = 0;
+        l0.gu_step = 7 * kMiB;
+        l0.d_bytes = 7 * kMiB;
+        for (int e = 0; e < 100; ++e) l0.cold_experts.push_back(e);   // 700 + 700 = 1400 MiB
+        BulkPinLayerInput l1{};
+        l1.il = 1;
+        l1.gu_step = 20 * kMiB;
+        l1.d_bytes = 10 * kMiB;
+        for (int e = 0; e < 100; ++e) l1.cold_experts.push_back(e);   // 2000 + 1000 = 3000 MiB
+
+        const BulkPinPlan tp = plan_bulk_pin_mirror({l0, l1}, 6 * kGiB, 8, 4096);
+        verify_plan_invariants(tp, 6 * kGiB, 8, 4096, "real-planner trailing idle slab invariants");
+        expect(tp.slabs.size() == 3 && tp.layers.size() == 2, "real-planner trailing: 3 slabs, 2 layers");
+        expect(tp.layers[0].gu_slab == 0 && tp.layers[0].d_slab == 0, "real-planner trailing: layer 0 in slab 0");
+        expect(tp.layers[1].gu_slab == 1 && tp.layers[1].d_slab == 2,
+               "real-planner trailing: layer 1 straddles slab 1 -> 2");
+        const size_t got_b = plan_bulk_pin_keep_prefix(tp, 2, kept_cold, kept_lent, &used_slabs);
+        expect(used_slabs == 1 && got_b == tp.slabs[0].bytes && kept_cold == 100 && kept_lent == 0,
+               "real-planner trailing s=2: excludes straddling layer 1 and trims unused slab 1");
+    }
+}
+
+void test_cap_floor_and_partial_ws_reserve() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kWin31_3G = uint64_t(32051) * kMiB;   // 31.3 GiB Windows host
+    constexpr uint64_t kAvail16_3G = uint64_t(16691) * kMiB; // ~16.3 GiB free after fill_expert_cache()
+    constexpr uint64_t kOutsideIQ3S = uint64_t(8397) * kMiB; // ~8.2 GiB outside VRAM
+    constexpr uint64_t kOutsideNVFP4 = uint64_t(14131) * kMiB; // ~13.8 GiB outside VRAM
+    const uint64_t pct27_31_3 = (kWin31_3G / 100) * 27 + ((kWin31_3G % 100) * 27) / 100;
+
+    // 1. Default trailing args (0, 0) stay byte-identical to prior behavior.
+    expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 24 * kGiB, false, true, 0, 0, 0) == 8704 * kMiB,
+           "floor=0 outside=0 matches baseline Windows 32 GiB idle");
+    expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 10 * kGiB, false, true, 0, 0, 0) == 4 * kGiB,
+           "floor=0 outside=0 matches baseline Windows 32 GiB busy");
+
+    // 2. 31.3 GiB Win + IQ3_S (outside 8.2 GiB <= 8.45 GiB cap): full 27% cap -> 100% cold experts pinned.
+    // At floor=3.0 GiB: reserve=6.5 GiB, avail_headroom=16.3-6.5=9.8 GiB -> cap = pct27 (~8.45 GiB) >= 8.2 GiB.
+    const size_t iq3s_f3 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, 3 * kGiB, kOutsideIQ3S);
+    expect(iq3s_f3 == (size_t) pct27_31_3 && iq3s_f3 >= kOutsideIQ3S,
+           "31.3 GiB Win + IQ3_S @3G floor: full ~8.45 GiB cap pins 100% cold experts without partial deduction");
+    // At soft_floor=3.5 GiB: reserve=7.0 GiB, avail_headroom=16.3-7.0=9.3 GiB -> still full ~8.45 GiB cap.
+    const size_t iq3s_f35 =
+        bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, uint64_t(3584) * kMiB, kOutsideIQ3S);
+    expect(iq3s_f35 == (size_t) pct27_31_3 && iq3s_f35 >= kOutsideIQ3S,
+           "31.3 GiB Win + IQ3_S @3.5G soft floor: still full ~8.45 GiB cap");
+
+    // 3. 31.3 GiB Win + NVFP4 (outside 13.8 GiB > cap): partial pin deducts +2.0 GiB unpinned-WS reserve.
+    // @3.0 GiB floor: reserve=6.5 GiB, partial_reserve=8.5 GiB -> 16.3 - 8.5 = 7.8 GiB (7987 MiB).
+    const size_t nvfp4_f3 =
+        bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    expect(nvfp4_f3 == (size_t) (kAvail16_3G - (uint64_t(8704) * kMiB)),
+           "31.3 GiB Win + NVFP4 @3G floor: partial cap == avail - (3.0 + 3.5 + 2.0) GiB (~7.8 GiB)");
+
+    // @7.5 GiB (7680 MiB) floor: reserve=11.0 GiB, partial_reserve=13.0 GiB -> 16.3 - 13.0 = 3.3 GiB (3379 MiB).
+    const size_t nvfp4_f75 =
+        bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, uint64_t(7680) * kMiB, kOutsideNVFP4);
+    expect(nvfp4_f75 == (size_t) (kAvail16_3G - (uint64_t(13312) * kMiB)),
+           "31.3 GiB Win + NVFP4 @7.5G floor: partial cap == avail - (7.5 + 3.5 + 2.0) GiB (~3.3 GiB)");
+
+    // 4. 16 GiB Win + NVFP4 (avail=9.0 GiB, floor=3.0 GiB, outside=13.8 GiB): 9.0 - 8.5 = 0.5 GiB (safe, zero OOM).
+    const size_t win16_nvfp4 =
+        bulk_pin_mirror_cap_bytes_for(16 * kGiB, 9 * kGiB, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    expect(win16_nvfp4 == uint64_t(512) * kMiB,
+           "16 GiB Win + NVFP4 (avail=9G, floor=3G): partial cap safely bounded to 0.5 GiB");
+
+    // 5. Starvation & saturation: avail below reserve or huge floor never underflows or wraps.
+    expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, 8 * kGiB, false, true, 0, 3 * kGiB, kOutsideNVFP4) == 0,
+           "partial reserve exceeding avail clamps cleanly to 0");
+    expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, UINT64_MAX, kOutsideNVFP4) == 0,
+           "UINT64_MAX host_min_free_bytes saturates cleanly to 0");
+    expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, UINT64_MAX - kGiB, kOutsideIQ3S) == 0,
+           "near-UINT64_MAX host_min_free_bytes saturates cleanly to 0");
+
+    // 6. avail_ram_bytes == 0 fallback applies floor + partial reserve against total_ram_bytes (> 8 GiB).
+    const size_t fallback_nvfp4 =
+        bulk_pin_mirror_cap_bytes_for(12 * kGiB, 0, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    // pct27(12 GiB) ~= 3.24 GiB, reserve = 6.5 GiB, partial_reserve = 8.5 GiB, 12 - 8.5 = 3.5 GiB -> min(3.24, 3.5).
+    const uint64_t pct27_12 = (12 * kGiB / 100) * 27 + ((12 * kGiB % 100) * 27) / 100;
+    expect(fallback_nvfp4 == (size_t) pct27_12, "avail=0 fallback respects pct27 when total - partial_reserve > pct27");
+    const size_t fallback_tight =
+        bulk_pin_mirror_cap_bytes_for(10 * kGiB, 0, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    // 10 - 8.5 = 1.5 GiB < pct27(10 GiB) (~2.7 GiB).
+    expect(fallback_tight == uint64_t(1536) * kMiB, "avail=0 fallback applies partial_reserve against total_ram_bytes");
+
+    // 6b. avail == 0 monotonicity across the 8.0 GiB boundary whenever host_min_free_bytes > 0.
+    const size_t fb_80_no_part = bulk_pin_mirror_cap_bytes_for(8 * kGiB, 0, false, true, 0, 3 * kGiB, 0);
+    const size_t fb_81_no_part =
+        bulk_pin_mirror_cap_bytes_for(uint64_t(8294) * kMiB, 0, false, true, 0, 3 * kGiB, 0);
+    // 8.0 GiB - 6.5 GiB = 1.5 GiB <= 8.1 GiB - 6.5 GiB (~1.6 GiB): strictly monotonic across 8.0 GiB!
+    expect(fb_80_no_part == uint64_t(1536) * kMiB && fb_80_no_part <= fb_81_no_part,
+           "avail=0 with floor > 0 is monotonic across 8.0 GiB boundary (no cliff)");
+    const size_t fb_80_part = bulk_pin_mirror_cap_bytes_for(8 * kGiB, 0, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    const size_t fb_81_part =
+        bulk_pin_mirror_cap_bytes_for(uint64_t(8294) * kMiB, 0, false, true, 0, 3 * kGiB, kOutsideNVFP4);
+    expect(fb_80_part == 0 && fb_81_part == 0,
+           "avail=0 partial pin with floor=3G at <= 8.1 GiB safely clamps to 0");
+    // Legacy avail == 0 && floor == 0 at 8.0 GiB keeps the > 8 GiB guard unchanged.
+    const uint64_t pct27_8 = (8 * kGiB / 100) * 27 + ((8 * kGiB % 100) * 27) / 100;
+    expect(bulk_pin_mirror_cap_bytes_for(8 * kGiB, 0, false, true, 0, 0, 0) == (size_t) pct27_8,
+           "legacy avail=0 floor=0 at 8.0 GiB preserves > 8 GiB guard");
+
+    // 7. Linux stays completely untouched regardless of host_min_free_bytes and outside_bytes.
+    const size_t lin_unchanged =
+        bulk_pin_mirror_cap_bytes_for(64 * kGiB, 30 * kGiB, false, false, 0, uint64_t(7680) * kMiB, kOutsideNVFP4);
+    expect(lin_unchanged == 15 * kGiB, "Linux cap ignores Windows floor/partial reserves (remains min(avail/2, total/2))");
+
+    // 8. Explicit STRATA_POLY_BULK_PIN_CAP_MIB still overrides floor/outside arguments.
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_CAP_MIB", "6144");
+        expect(bulk_pin_mirror_cap_bytes(kWin31_3G, kAvail16_3G, false, uint64_t(7680) * kMiB, kOutsideNVFP4) ==
+                   6144 * kMiB,
+               "STRATA_POLY_BULK_PIN_CAP_MIB overrides floor-aware auto cap");
+    }
+}
+
+void test_hot_rank_cold_experts_and_plan_truncation() {
+    // 1. Precedence: recent > (prior + use) > ascending expert ID.
+    {
+        constexpr int kLayer = 1;
+        constexpr int kNExpert = 8;
+        std::vector<float> recent(2 * kNExpert, 0.0f);
+        std::vector<int64_t> prior(2 * kNExpert, 0);
+        std::vector<int64_t> use(2 * kNExpert, 0);
+        const size_t base = (size_t) kLayer * (size_t) kNExpert;
+
+        // Expert 5: highest recent (3.5), low prior+use -> #1
+        recent[base + 5] = 3.5f;
+        prior[base + 5] = 1;
+        // Expert 2: recent 2.0, prior+use = 50 -> #2
+        recent[base + 2] = 2.0f;
+        prior[base + 2] = 30;
+        use[base + 2] = 20;
+        // Expert 7: recent 2.0, prior+use = 40 -> #3
+        recent[base + 7] = 2.0f;
+        prior[base + 7] = 40;
+        // Expert 6: recent 0.0, prior+use = 100 -> #4 (beats expert 4 with 100? No, tie-break 4 < 6!)
+        prior[base + 6] = 60;
+        use[base + 6] = 40;
+        // Expert 4: recent 0.0, prior+use = 100 -> #4 before expert 6 (ascending ID tie-break)
+        prior[base + 4] = 90;
+        use[base + 4] = 10;
+        // Experts 0, 1, 3: all (0.0f, 0) -> ascending ID tie-break: 0, 1, 3
+        std::vector<int> cold = {7, 3, 6, 1, 5, 4, 0, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, kLayer, kNExpert, recent, prior, use);
+        const std::vector<int> expected = {5, 2, 7, 4, 6, 0, 1, 3};
+        expect(cold == expected, "hot_rank: recent > prior+use > ascending expert ID tie-break");
+    }
+
+    // 2. Empty / short vectors, NaN recent, overflow-saturating prior+use, and invalid layer/n_expert guards.
+    {
+        std::vector<int> cold = {9, 2, 5, 0, 7};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 16, {}, {}, {});
+        expect((cold == std::vector<int>{0, 2, 5, 7, 9}), "hot_rank: empty vectors fall back to ascending ID");
+
+        // Short vectors: only indices 0..3 present; indices >= 4 treated as (0.0f, 0).
+        std::vector<float> short_recent = {0.0f, 0.0f, 1.5f};
+        std::vector<int64_t> short_prior = {0, 0, 0, 0, 0, 50};
+        std::vector<int64_t> short_use = {};
+        cold = {9, 5, 2, 0, 7};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 16, short_recent, short_prior, short_use);
+        expect((cold == std::vector<int>{2, 5, 0, 7, 9}), "hot_rank: short vectors safely treat OOB as 0");
+
+        // Invalid il < 0 or n_expert <= 0: never indexes vectors, sorts deterministically ascending.
+        cold = {4, 1, 3, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, -1, 8, {99.f}, {99}, {99});
+        expect((cold == std::vector<int>{1, 2, 3, 4}), "hot_rank: il < 0 safely falls back to ascending ID");
+        cold = {4, 1, 3, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 0, {99.f}, {99}, {99});
+        expect((cold == std::vector<int>{1, 2, 3, 4}), "hot_rank: n_expert <= 0 safely falls back to ascending ID");
+
+        // NaN recent treated as 0.0f and int64 overflow saturates cleanly.
+        std::vector<float> nan_recent = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f};
+        std::vector<int64_t> big_prior = {std::numeric_limits<int64_t>::max() - 5, 0, 10};
+        std::vector<int64_t> big_use = {100, 0, 0};
+        cold = {2, 0, 1};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 3, nan_recent, big_prior, big_use);
+        expect((cold == std::vector<int>{1, 0, 2}), "hot_rank: NaN recent treated as 0.0f and int64 prior+use saturates");
+
+        // Single-element and empty vectors are safe no-ops.
+        std::vector<int> one = {42};
+        sort_bulk_pin_cold_experts_by_hotness(one, 0, 64, {}, {}, {});
+        expect((one == std::vector<int>{42}), "hot_rank: single element unchanged");
+        std::vector<int> none;
+        sort_bulk_pin_cold_experts_by_hotness(none, 0, 64, {}, {}, {});
+        expect(none.empty(), "hot_rank: empty cold_experts safe");
+    }
+
+    // 3. End-to-end with plan_bulk_pin_mirror cap truncation: keeps hottest cold experts, packed ascending for DMA.
+    {
+        constexpr int kNExpert = 16;
+        constexpr size_t kGuStep = 8192;
+        constexpr size_t kDBytes = 4096;   // 12 KiB/expert; 4 experts = 32 KiB [gu] + 16 KiB [d] = 48 KiB
+        std::vector<float> recent(kNExpert, 0.0f);
+        std::vector<int64_t> prior(kNExpert, 0);
+        std::vector<int64_t> use(kNExpert, 0);
+        // Make high-ID cold experts {14, 11, 9, 6} the hottest; low-ID experts {0..5} stay cold (score 0).
+        recent[14] = 5.0f;
+        prior[11] = 500;
+        prior[9] = 300;
+        use[6] = 200;
+
+        BulkPinLayerInput in{};
+        in.il = 0;
+        in.gu_step = kGuStep;
+        in.d_bytes = kDBytes;
+        for (int e = 0; e < kNExpert; ++e) in.cold_experts.push_back(e);
+        sort_bulk_pin_cold_experts_by_hotness(in.cold_experts, 0, kNExpert, recent, prior, use);
+
+        // Cap of 48 KiB fits exactly 4 experts out of 16.
+        const BulkPinPlan plan = plan_bulk_pin_mirror({in}, 48 * 1024, 4, 4096);
+        verify_plan_invariants(plan, 48 * 1024, 4, 4096, "hot_rank truncated plan invariants");
+        expect(plan.layers.size() == 1 && plan.n_cold_included == 4, "hot_rank truncated plan: 4 hottest cold experts fit");
+        const std::vector<int> exp_selected = {6, 9, 11, 14};
+        expect(plan.layers[0].experts == exp_selected,
+               "hot_rank truncated plan: retains hottest {14,11,9,6} and sorts ascending {6,9,11,14} for DMA coalescing");
+    }
+}
+
+void test_direct_bulk_swap_budget_and_unpinned_cap() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kSlotIQ3S = size_t(1310720);    // 1.25 MiB -> 36 MiB / 1.25 MiB = 28
+    constexpr size_t kSlotIQ3SAvg = size_t(1321205); // ~1.26 MiB avg (1x 1.69 MiB Q4_K + 37x 1.25 MiB IQ3_S) -> 28
+    constexpr size_t kSlotUDQ4Avg = size_t(2055209); // ~1.96 MiB avg -> 18
+    constexpr size_t kSlotUDQ4 = 2 * kMiB;           // 2.00 MiB -> 36 MiB / 2.00 MiB = 18
+
+    // OFF returns base_swaps unchanged.
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3S, false) == 17, "budget OFF: returns base_swaps");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4, false) == 17, "budget OFF UD-Q4: returns base_swaps");
+
+    // Non-positive base_swaps or avg_slot_bytes == 0 returns base_swaps unchanged.
+    expect(resolve_direct_bulk_swap_budget(0, kSlotIQ3S, true) == 0, "budget base=0: returns 0");
+    expect(resolve_direct_bulk_swap_budget(-1, kSlotIQ3S, true) == -1, "budget base=-1: returns -1");
+    expect(resolve_direct_bulk_swap_budget(17, 0, true) == 17, "budget avg_slot_bytes=0: returns base_swaps");
+
+    // Target 36 MiB draft-window byte budget using avg_slot_bytes (immune to Layer-0 Q4_K outlier).
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3S, true) == 28, "budget 1.25 MiB IQ3_S: expands 17 -> 28");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3SAvg, true) == 28, "budget 1.26 MiB IQ3_S avg: expands 17 -> 28");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4Avg, true) == 18, "budget 1.96 MiB UD-Q4 avg: expands 17 -> 18");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4, true) == 18, "budget 2.0 MiB UD-Q4: expands 17 -> 18");
+    expect(resolve_direct_bulk_swap_budget(17, 4 * kMiB, true) == 17, "budget 4.0 MiB: never shrinks below base_swaps");
+    expect(resolve_direct_bulk_swap_budget(17, 256 * 1024, true) == 28, "budget tiny slot: caps at 28");
+
+    // base_swaps > 28 preserved unchanged (e.g. high-BW PCIe or TRIM_STACK=0).
+    expect(resolve_direct_bulk_swap_budget(64, kSlotIQ3S, true) == 64, "budget base=64 > 28: preserved");
+    expect(resolve_direct_bulk_swap_budget(32, kSlotUDQ4, true) == 32, "budget base=32 > 28: preserved");
+
+    // resolve_direct_bulk_unpinned_cap: normal vs expanded budget.
+    expect(resolve_direct_bulk_unpinned_cap(17, 17) == 17, "unpinned_cap normal (17, 17) -> 17");
+    expect(resolve_direct_bulk_unpinned_cap(17, 10) == 10, "unpinned_cap below base (17, 10) -> 10");
+    expect(resolve_direct_bulk_unpinned_cap(0, 28) == 28, "unpinned_cap explicit/unset base (0, 28) -> 28");
+    expect(resolve_direct_bulk_unpinned_cap(17, 28) == 8, "unpinned_cap expanded IQ3_S (17, 28) -> 8");
+    expect(resolve_direct_bulk_unpinned_cap(17, 18) == 8, "unpinned_cap expanded UD-Q4 (17, 18) -> 8");
+    expect(resolve_direct_bulk_unpinned_cap(4, 28) == 4, "unpinned_cap small base expanded (4, 28) -> 4");
+    expect(resolve_direct_bulk_unpinned_cap(17, 0) == 0, "unpinned_cap eff=0 -> 0");
+    expect(resolve_direct_bulk_unpinned_cap(17, -1) == 0, "unpinned_cap eff<0 -> 0");
+}
+
+void test_resolve_swap_rank_thresholds() {
+    // 1. OFF or keep <= 0 / >= 1 / NaN returns exact legacy {base_swap_min, 1.0f}.
+    {
+        const SwapRankThresholds off = resolve_swap_rank_thresholds(2.0f, 0.95f, false);
+        expect(off.swap_min == 2.0f && off.once_min == 1.0f, "thresholds OFF: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds k1 = resolve_swap_rank_thresholds(2.0f, 1.0f, true);
+        expect(k1.swap_min == 2.0f && k1.once_min == 1.0f, "thresholds keep=1.0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds kgt1 = resolve_swap_rank_thresholds(2.0f, 1.05f, true);
+        expect(kgt1.swap_min == 2.0f && kgt1.once_min == 1.0f, "thresholds keep>1.0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds k0 = resolve_swap_rank_thresholds(2.0f, 0.0f, true);
+        expect(k0.swap_min == 2.0f && k0.once_min == 1.0f, "thresholds keep=0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds kneg = resolve_swap_rank_thresholds(2.0f, -0.5f, true);
+        expect(kneg.swap_min == 2.0f && kneg.once_min == 1.0f, "thresholds keep<0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds knan =
+            resolve_swap_rank_thresholds(2.0f, std::numeric_limits<float>::quiet_NaN(), true);
+        expect(knan.swap_min == 2.0f && knan.once_min == 1.0f, "thresholds keep=NaN: legacy {2.0, 1.0}");
+    }
+
+    // 2. Active on decode steps written in {3, 4, 8} with swap_half = 64.
+    for (int written : {3, 4, 8}) {
+        const float keep = std::exp2(-(float) written / 64.0f);
+        const SwapRankThresholds thr = resolve_swap_rank_thresholds(2.0f, keep, true);
+
+        // 2-use miss in a single step -> decayed score is 2.0f * keep -> MUST enter Phase 1 (cand).
+        const float two_use = 2.0f * keep;
+        expect(two_use >= thr.swap_min, "thresholds: 2*keep enters Phase 1");
+        // Even 1 ULP below 2.0f * keep survives kEps = 1 - 1e-5f rounding guard.
+        expect(std::nextafter(two_use, 0.0f) >= thr.swap_min, "thresholds: 1-ULP below 2*keep enters Phase 1");
+        // Clearly below 2*keep does not enter Phase 1.
+        expect(1.999f * keep < thr.swap_min, "thresholds: 1.999*keep stays below Phase 1");
+
+        // Cross-step 2-hit (e.g. 1.98*keep or (keep + 1.0f)*keep) -> enters Phase 2 (once).
+        expect(1.98f * keep >= thr.once_min, "thresholds: 1.98*keep enters Phase 2");
+        expect((keep + 1.0f) * keep >= thr.once_min, "thresholds: (keep+1)*keep enters Phase 2");
+        expect(std::nextafter(1.5f * keep, 0.0f) >= thr.once_min, "thresholds: 1-ULP below 1.5*keep enters Phase 2");
+        expect(1.499f * keep < thr.once_min, "thresholds: 1.499*keep stays below Phase 2");
+
+        // 1-use noise miss -> decayed score is 1.0f * keep -> MUST stay strictly below Phase 2.
+        expect(1.0f * keep < thr.once_min, "thresholds: 1*keep noise rejected from Phase 2");
+    }
+}
+
+}   // namespace
+
+int main() {
+    test_plan_iq3s_full_cold_plus_lent();
+    test_plan_nvfp4_proportional_cap();
+    test_plan_dedup_and_edge_cases();
+    test_coalesce_runs();
+    test_cold_lent_non_interleaving_and_ptr_sort();
+    test_cap_and_env();
+    test_plan_max_slabs_8_and_keep_prefix();
+    test_cap_floor_and_partial_ws_reserve();
+    test_hot_rank_cold_experts_and_plan_truncation();
+    test_direct_bulk_swap_budget_and_unpinned_cap();
+    test_resolve_swap_rank_thresholds();
+    if (g_fail != 0) {
+        std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
+        return 1;
+    }
+    std::printf("poly_bulk_pin_mirror_test: ALL PASSED\n");
+    return 0;
+}

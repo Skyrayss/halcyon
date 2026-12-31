@@ -20,6 +20,7 @@
 #include "draft_head_q4.hpp"
 #include "poly_pdl.hpp"
 
+#include <atomic>
 #include <cstring>
 
 namespace strata::poly {
@@ -33,6 +34,30 @@ inline void dhq4_launched(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+inline bool dhq4_is_wave32() {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    static std::atomic<int> w32[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int v = w32[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        v = (p.warpSize == 32) ? 1 : -1;
+        w32[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+#else
+    return true;
+#endif
 }
 
 __constant__ int8_t kDhq4Iq4Nl[16] = {
@@ -689,9 +714,53 @@ __global__ void dhq4_likeliest_remap_kernel(const float* __restrict__ x, int n, 
     out->prob = sum > 0.0f ? (1.0f / sum) : 0.0f;
 }
 
+__global__ void dhq4_likeliest_remap_batch_kernel(const float* __restrict__ logits, int n,
+                                                  const int32_t* __restrict__ vocab_dev, Likeliest* __restrict__ out) {
+    __shared__ float part[32];
+    __shared__ int first[32];
+    const int row = (int) blockIdx.x;
+    const float* __restrict__ x = logits + (size_t) row * (size_t) n;
+    const int n4 = ((uintptr_t) x & 15) == 0 ? n / 4 : 0;
+    const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+    float m = -INFINITY;
+#pragma unroll 4
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = x4[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
+    m = dhq4_block_max_f32(m, part);
+    int at = n;
+    float sum = 0.0f;
+    const auto one = [&](float v, int i) {
+        if (v == m) at = min(at, i);
+        if (v > m - 20.0f) sum += expf(v - m);
+    };
+#pragma unroll 4
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = x4[i];
+        one(v.x, 4 * i);
+        one(v.y, 4 * i + 1);
+        one(v.z, 4 * i + 2);
+        one(v.w, 4 * i + 3);
+    }
+    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) one(x[i], i);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) at = min(at, __shfl_xor_sync(0xffffffffu, at, o, 32));
+    if ((threadIdx.x & 31) == 0) first[threadIdx.x >> 5] = at;
+    sum = dhq4_block_sum_f32(sum, part);
+    if (threadIdx.x != 0) return;
+    for (int k = 1; k < int(blockDim.x) / 32; ++k) at = min(at, first[k]);
+    const int idx = at < n ? at : 0;
+    out[row].token = vocab_dev ? vocab_dev[idx] : idx;
+    out[row].prob = sum > 0.0f ? (1.0f / sum) : 0.0f;
+}
+
 }  // namespace
 
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_HIP_GFX906)
+bool q4_draft_head_wave32() { return dhq4_is_wave32(); }
+
 namespace {
 __device__ inline float ldw(const half* w, size_t i) { return __half2float(w[i]); }
 
@@ -707,10 +776,78 @@ __global__ void indexed_float_head(const W* w, const int32_t* ids, const float* 
     acc = block_sum(acc, part);
     if (threadIdx.x == 0) y[(size_t)t * count + row] = acc;
 }
+
+// Indexed counterpart of gemv_rows_bf16_vec8_kernel (kernels.cu): identical 128-bit uint4/float4 loads,
+// reverse-nested fmaf chain, warp_sum, and cross-warp reduction order. Gives 0-ULP bit-exact parity with
+// CUDA gemv_bf16() (gemv_rows_bf16_vec8_kernel and wide vec8 kernels) and provides a vectorized BF16 indexed
+// path on HIP Wave32 (where gemv_bf16() uses k-rotated gemv_hip_vec_kernel).
+__global__ void __launch_bounds__(256)
+indexed_bf16_vec8_head(const uint16_t* __restrict__ w, const int32_t* __restrict__ ids,
+                       const float* __restrict__ x, float* __restrict__ y,
+                       int width, int count, int cols) {
+    __shared__ float part[8][GEMV_ROWS];
+    const int row = int(blockIdx.x);
+    const int n8 = width >> 3;
+    const int tid = int(threadIdx.x);
+    float w0 = 0.f, w1v = 0.f, w2v = 0.f, w3 = 0.f, w4 = 0.f, w5 = 0.f, w6 = 0.f, w7 = 0.f;
+    if (tid < n8) {
+        const uint4 raw = reinterpret_cast<const uint4*>(w + size_t(ids[row]) * width)[tid];
+        w0 = __uint_as_float(raw.x << 16);
+        w1v = __uint_as_float(raw.x & 0xffff0000u);
+        w2v = __uint_as_float(raw.y << 16);
+        w3 = __uint_as_float(raw.y & 0xffff0000u);
+        w4 = __uint_as_float(raw.z << 16);
+        w5 = __uint_as_float(raw.z & 0xffff0000u);
+        w6 = __uint_as_float(raw.w << 16);
+        w7 = __uint_as_float(raw.w & 0xffff0000u);
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int t = 0; t < cols; ++t) {
+        float acc = 0.0f;
+        if (tid < n8) {
+            const float4* xr = reinterpret_cast<const float4*>(x + size_t(t) * width) + (tid << 1);
+            const float4 a = xr[0], b = xr[1];
+            acc = fmaf(w0, a.x, fmaf(w1v, a.y, fmaf(w2v, a.z, fmaf(w3, a.w,
+                  fmaf(w4, b.x, fmaf(w5, b.y, fmaf(w6, b.z, w7 * b.w)))))));
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) part[warp][t] = acc;
+    }
+    __syncthreads();
+    if (tid < cols) {
+        float s = 0.0f;
+        const int nw = int(blockDim.x) >> 5;
+        for (int k = 0; k < nw; ++k) s += part[k][tid];
+        y[size_t(tid) * count + row] = s;
+    }
+}
 }  // namespace
 
 void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                  float* y, int width, int count, int cols, void* stream) {
+    if (!dhq4_is_wave32()) throw std::runtime_error("indexed float draft head requires warpSize == 32");
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (type == 30 && cuda_bf16_wide_gemv_enabled() &&
+        cuda_bf16_wide_gemv_fit(w, nullptr, x, width, count, 0, cols)) {
+        const int t8 = ((width >> 3) + 31) & ~31;
+        for (int c0 = 0; c0 < cols; c0 += GEMV_ROWS) {
+            const int chunk = std::min(GEMV_ROWS, cols - c0);
+            indexed_bf16_vec8_head<<<count, t8, 0, dhq4_cs(stream)>>>(
+                static_cast<const uint16_t*>(w), ids, x + size_t(c0) * size_t(width),
+                y + size_t(c0) * size_t(count), width, count, chunk);
+            dhq4_launched("indexed float draft head");
+        }
+        return;
+    }
+#endif
+    if (type == 30 && gemv_rows_bf16_vec8_fit(w, w, x, width, cols)) {
+        const int t8 = ((width >> 3) + 31) & ~31;
+        indexed_bf16_vec8_head<<<count, t8, 0, dhq4_cs(stream)>>>(
+            static_cast<const uint16_t*>(w), ids, x, y, width, count, cols);
+        dhq4_launched("indexed float draft head");
+        return;
+    }
     const int threads = width >= 128 ? sum_threads(width) : 32;
     const dim3 grid(count, cols);
     if (type == 0) indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const float*>(w), ids, x, y, width, count);
@@ -763,6 +900,8 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
 
 void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, float* y, int n_in, int64_t n_rows,
                         int ncols, float scale, void* stream) {
+    if (!dhq4_is_wave32())
+        throw std::runtime_error("q4_draft_head_gemv: requires a Wave32 GPU (warpSize == 32)");
     if (!q4_head || !x || !act_buf || !y || n_in <= 0 || (n_in % 32) != 0 || n_rows <= 0 || ncols <= 0)
         throw std::invalid_argument("q4_draft_head_gemv: invalid pointer or shape");
 
@@ -836,6 +975,8 @@ void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, floa
 
 void q4_draft_head_gemv_topk(const void* q4_head, const float* x, void* act_buf, float* cval, int32_t* cidx, int n_in,
                              int64_t n_rows, int ncols, int n_blocks, float scale, void* stream) {
+    if (!dhq4_is_wave32())
+        throw std::runtime_error("q4_draft_head_gemv_topk: requires a Wave32 GPU (warpSize == 32)");
     if (!q4_head || !x || !act_buf || !cval || !cidx || n_in <= 0 || (n_in % 32) != 0 || n_in > 2048 || n_rows <= 0 ||
         ncols <= 0 || ncols > 8 || n_blocks <= 0)
         throw std::invalid_argument("q4_draft_head_gemv_topk: invalid pointer or shape");
@@ -910,6 +1051,15 @@ void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Li
         throw std::invalid_argument("q4_likeliest_remap: invalid pointer or n");
     dhq4_likeliest_remap_kernel<<<1, 1024, 0, dhq4_cs(stream)>>>(logits, n, vocab_dev, out);
     dhq4_launched("q4_likeliest_remap");
+}
+
+void q4_likeliest_remap_batch(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out,
+                               void* stream) {
+    if (rows <= 0) return;
+    if (!logits || !out || n <= 0)
+        throw std::invalid_argument("q4_likeliest_remap_batch: invalid pointer or n");
+    dhq4_likeliest_remap_batch_kernel<<<(unsigned) rows, 1024, 0, dhq4_cs(stream)>>>(logits, n, vocab_dev, out);
+    dhq4_launched("q4_likeliest_remap_batch");
 }
 
 }  // namespace strata::poly

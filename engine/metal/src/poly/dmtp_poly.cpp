@@ -8,6 +8,10 @@
 //   - Single-stream Metal ICB graph capture for draft rounds (zero per-round host sync inside graph).
 #include "dmtp_poly.hpp"
 #include "dflash2_poly.hpp"
+#include "draft_head_q4.hpp"
+#include "poly_env.hpp"
+#include "repack.hpp"
+#include "temp_mmap_buf.hpp"
 
 #include "launch.hpp"
 #include "strata/gpu/metal.hpp"
@@ -429,6 +433,7 @@ struct DmtpDrafter::Impl {
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
     bool head_bound = false;
+    bool head_indexed = false;
     bool head_timing = false;
 
     // MTP device sources
@@ -519,6 +524,21 @@ struct DmtpDrafter::Impl {
 
     // Captured Metal ICB graph
     cudaGraphExec_t draft_graph = nullptr;
+    poly::PlanarPackFormat draft_graph_head_planar_fmt = poly::PlanarPackFormat::None;
+
+    poly::PlanarPackFormat head_planar_fmt_live() const noexcept {
+        if (head_type != 14u || !head_w || !poly::metal_planar_pack_registry_active()) {
+            return poly::PlanarPackFormat::None;
+        }
+        const auto fmt = poly::metal_planar_pack_query(head_w);
+        return (fmt == poly::PlanarPackFormat::Q6_K_N8 || fmt == poly::PlanarPackFormat::Q6_K_N16)
+                   ? fmt
+                   : poly::PlanarPackFormat::None;
+    }
+
+    bool head_planar_live() const noexcept {
+        return head_planar_fmt_live() != poly::PlanarPackFormat::None;
+    }
 
     ~Impl() {
         if (cs) cudaStreamSynchronize(cs);
@@ -541,6 +561,7 @@ struct DmtpDrafter::Impl {
             cudaGraphExecDestroy(draft_graph);
             draft_graph = nullptr;
         }
+        draft_graph_head_planar_fmt = poly::PlanarPackFormat::None;
     }
 
     void launch_copy_i32(int32_t* dst, const int32_t* src, int n, cudaStream_t st) const {
@@ -1204,8 +1225,54 @@ struct DmtpDrafter::Impl {
         } else if (head_type == 30u) {
             gemv_bf16(static_cast<const uint16_t*>(head_w), hidden, logits, N, (int) n_dvocab, (int) n_dvocab, Dn, st);
         } else {
-            kernels::native_quantize_q8_1(hidden, xq_head, N, Dn, st);
-            kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, Dn, st);
+            bool planar_done = false;
+            if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
+                int64_t no_full = 0;
+                const auto pfmt = poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full);
+                if (pfmt == poly::PlanarPackFormat::Q6_K_N8) {
+                    if (head_indexed) {
+                        poly::planar_q6_n8_gemm_f32_indexed(
+                            head_w, dvocab, (int) n_dvocab, (int) no_full,
+                            hidden, logits, N, Dn, st, poly::metal_fast_math_enabled());
+                    } else {
+                        if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                            poly::metal_planar_q6_n8_abort_unsupported("dmtp_head(unaligned head slice)", head_w);
+                        }
+                        poly::planar_q6_n8_gemm_f32(
+                            head_w, hidden, logits, N, (int) n_dvocab, Dn, st,
+                            poly::metal_fast_math_enabled());
+                    }
+                    planar_done = true;
+                } else if (pfmt == poly::PlanarPackFormat::Q6_K_N16) {
+                    if (head_indexed) {
+                        poly::planar_q6_n16_gemm_f32_indexed(
+                            head_w, dvocab, (int) n_dvocab, (int) no_full,
+                            hidden, logits, N, Dn, st, poly::metal_fast_math_enabled());
+                    } else {
+                        if ((n_dvocab & 15) != 0 || (no_full & 15) != 0) {
+                            poly::metal_planar_moe_n16_abort_unsupported("dmtp_head(unaligned head slice)", head_w);
+                        }
+                        poly::planar_q6_n16_gemm_f32(
+                            head_w, hidden, logits, N, (int) n_dvocab, Dn, st,
+                            poly::metal_fast_math_enabled());
+                    }
+                    planar_done = true;
+                }
+            }
+            if (!planar_done) {
+                kernels::native_quantize_q8_1(hidden, xq_head, N, Dn, st);
+                if (head_indexed) {
+                    const size_t x_row_b = kernels::native_q8_1_bytes(N);
+                    for (int r0 = 0; r0 < Dn; r0 += 8) {
+                        const int rc = std::min(8, Dn - r0);
+                        mmvq_rows_indexed((int) head_type, head_w, dvocab,
+                                          static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
+                                          logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                    }
+                } else {
+                    kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, Dn, st);
+                }
+            }
         }
         if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (Dn * n_dvocab), false, st);
 
@@ -1370,6 +1437,14 @@ struct DmtpDrafter::Impl {
             err = "dmtp_poly: embeddings not bound before capture";
             return false;
         }
+        const auto live_head_planar_fmt = head_planar_fmt_live();
+        if (live_head_planar_fmt != poly::PlanarPackFormat::None) {
+            const int Dn = cfg.scored_last - cfg.scored_first + 1;
+            if (!poly::metal_planar_q6_n8_ensure_f16_scratch(cs, size_t(std::max(32, Dn)) * size_t(cfg.hidden_size))) {
+                err = "dmtp_poly: failed to pre-allocate planar Q6_K FP16 scratch";
+                return false;
+            }
+        }
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "dmtp_poly: cudaStreamBeginCapture failed";
             return false;
@@ -1392,6 +1467,7 @@ struct DmtpDrafter::Impl {
             err = std::string("dmtp_poly: draft graph capture failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        draft_graph_head_planar_fmt = live_head_planar_fmt;
         cudaGraphDestroy(graph);
         cudaGraphUpload(draft_graph, cs);
         cudaStreamSynchronize(cs);
@@ -1420,8 +1496,8 @@ DmtpWeightFormat DmtpDrafter::parse_weight_format(const char* s, DmtpWeightForma
 int DmtpDrafter::resolve_full_window(int requested, int max_context, size_t gpu_total_bytes) {
     int req = requested;
     if (req < 0) {
-        if (const char* env = std::getenv("STRATA_POLY_DMTP_FULL_WINDOW"); env && *env) {
-            std::string s(env);
+        if (const char* env_v = env::env_nonempty_str("STRATA_POLY_DMTP_FULL_WINDOW")) {
+            std::string s(env_v);
             for (char& c : s) c = (char) std::tolower((unsigned char) c);
             if (s != "auto") {
                 req = std::atoi(s.c_str());
@@ -1582,11 +1658,11 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
 
     size_t free_b = 0, total_b = 0;
     (void) cudaMemGetInfo(&free_b, &total_b);
-    if (const char* g = std::getenv("STRATA_POLY_DMTP_GRAPHS"); g && g[0] == '0') impl->graphs_on = false;
+    if (!env::env_flag_default("STRATA_POLY_DMTP_GRAPHS", true)) impl->graphs_on = false;
 
     DmtpWeightFormat wf = opts.weights;
     if (wf == DmtpWeightFormat::kAuto) {
-        wf = parse_weight_format(std::getenv("STRATA_POLY_DMTP_WEIGHTS"), DmtpWeightFormat::kAuto);
+        wf = parse_weight_format(env::env_str("STRATA_POLY_DMTP_WEIGHTS"), DmtpWeightFormat::kAuto);
     }
     impl->wf_req = wf;
     if (wf == DmtpWeightFormat::kBF16) {
@@ -1603,13 +1679,13 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     impl->full_cap = std::max(C.sliding_window + 64, eff_l4_span + 64);
     int l4_q8_req = opts.l4_kv_q8;
     if (l4_q8_req < 0) {
-        if (const char* env = std::getenv("STRATA_POLY_DMTP_L4_Q8"); env && *env) {
-            if (env[0] == '0') l4_q8_req = 0;
-            else if (env[0] == '1') l4_q8_req = 1;
+        if (const char* env_v = env::env_nonempty_str("STRATA_POLY_DMTP_L4_Q8")) {
+            if (env_v[0] == '0') l4_q8_req = 0;
+            else if (env_v[0] == '1') l4_q8_req = 1;
         }
     }
     impl->l4_q8 = (l4_q8_req >= 0) ? (l4_q8_req != 0) : (impl->full_cap > 4096);
-    if (const char* ht = std::getenv("STRATA_POLY_DMTP_HEAD_TIMING"); ht && ht[0] == '1') {
+    if (const char* ht = env::env_nonempty_str("STRATA_POLY_DMTP_HEAD_TIMING"); ht && ht[0] == '1') {
         impl->head_timing = true;
         impl->graphs_on = false;
     }
@@ -1643,7 +1719,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         (size_t) wide * (size_t) std::max(lr, hc),
         (size_t) C.vocab_size * (size_t) R,
     });
-    std::vector<uint16_t> host_buf;
+    strata::poly::TempMmapBuf<uint16_t> host_buf;
     uint16_t* d_stage = nullptr;
     if (cudaMalloc((void**) &d_stage, max_mat_elems * 2) != cudaSuccess) {
         err = "dmtp_poly: out of device memory for load staging";
@@ -1655,7 +1731,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     } free_stage{d_stage};
 
     auto read_bf16 = [&](const std::string& name, std::initializer_list<int64_t> want,
-                         std::vector<uint16_t>& dst) -> bool {
+                         strata::poly::TempMmapBuf<uint16_t>& dst) -> bool {
         const SafeTensorsFile::Entry* e = st.find(name);
         if (!e) { err = "dmtp_poly: missing tensor " + name; return false; }
         if (e->dtype != "BF16") { err = "dmtp_poly: tensor " + name + " is " + e->dtype + ", expected BF16"; return false; }
@@ -1663,7 +1739,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         int64_t elems = 1;
         for (int64_t w : want) elems *= w;
         if (e->bytes != (uint64_t) elems * 2) { err = "dmtp_poly: wrong byte size for " + name; return false; }
-        dst.resize((size_t) elems);
+        dst.resize_discard((size_t) elems);
         sf.seekg((std::streamoff) e->offset);
         sf.read(reinterpret_cast<char*>(dst.data()), (std::streamsize) e->bytes);
         if (!sf) { err = "dmtp_poly: short read on " + name; return false; }
@@ -1809,7 +1885,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         if (!impl->pred_cb || !impl->succ_cb) return false;
 
         impl->layers.resize((size_t) C.num_layers);
-        std::vector<uint16_t> q_tmp, g_tmp, qg_tmp;
+        strata::poly::TempMmapBuf<uint16_t> q_tmp, g_tmp, qg_tmp;
         for (int l = 0; l < C.num_layers; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             LayerWeights& L = impl->layers[(size_t) l];
@@ -1819,7 +1895,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
 
             if (!read_bf16(p + "self_attn.q_proj.weight", {AQ, N}, q_tmp)) return false;
             if (!read_bf16(p + "self_attn.output_gate_proj.weight", {AQ, N}, g_tmp)) return false;
-            qg_tmp.resize(size_t(2) * size_t(AQ) * size_t(N));
+            qg_tmp.resize_discard(size_t(2) * size_t(AQ) * size_t(N));
             for (int h = 0; h < C.num_heads; ++h) {
                 for (int r = 0; r < C.head_dim; ++r) {
                     std::memcpy(&qg_tmp[(size_t(2 * h) * C.head_dim + r) * N],
@@ -1852,7 +1928,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         return false;
     }
 
-    host_buf.clear(); host_buf.shrink_to_fit();
+    host_buf.release();
     cudaFree(d_stage);
     d_stage = nullptr;
 
@@ -2036,7 +2112,13 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
         err = "dmtp_poly: unsupported head GGUF type " + std::to_string(head_type);
         return false;
     }
+    if (poly::metal_planar_pack_query(head_w_dev) != poly::PlanarPackFormat::None) {
+        err = "dmtp_poly: bind_head requires raw (non-planar) head_w_dev before STRATA_METAL_PLANAR_Q6K repack";
+        return false;
+    }
     impl_->drop_graphs();
+    impl_->head_bound = false;
+    impl_->head_w = nullptr;
 
     const int N = impl_->cfg.hidden_size;
     const int Dn = impl_->cfg.scored_last - impl_->cfg.scored_first + 1;
@@ -2045,10 +2127,17 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
     impl_->head_scale = head_scale;
     impl_->head_sub = nullptr;
     impl_->dvocab = nullptr;
+    impl_->head_indexed = false;
 
     const int64_t active_rows = !draft_vocab.empty() ? (int64_t) draft_vocab.size() : head_rows;
     impl_->n_dvocab = active_rows;
     if (!draft_vocab.empty()) {
+        for (int32_t id : draft_vocab) {
+            if (id < 0 || id >= head_rows) {
+                err = "dmtp_poly: draft_vocab id out of range";
+                return false;
+            }
+        }
         const size_t dv_bytes = draft_vocab.size() * sizeof(int32_t);
         impl_->dvocab = (int32_t*) impl_->dmalloc(dv_bytes, err, "dmtp dvocab");
         if (!impl_->dvocab ||
@@ -2056,28 +2145,32 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
             if (err.empty()) err = "dmtp_poly: failed to upload draft_vocab";
             return false;
         }
-        const size_t row_bytes = (head_type == 0u) ? (size_t(N) * 4u)
-                               : (head_type == 1u || head_type == 30u) ? (size_t(N) * 2u)
-                               : kernels::native_mmvq_weight_bytes((int) head_type, N, 1);
-        impl_->head_sub = impl_->dmalloc(size_t(active_rows) * row_bytes, err, "dmtp head sub");
-        if (!impl_->head_sub) return false;
-        try {
-            DmtpArgs a;
-            a.p[0] = head_w_dev;
-            a.p[1] = impl_->dvocab;
-            a.p[2] = impl_->head_sub;
-            a.i64[0] = (int64_t) row_bytes;
-            a.i64[1] = active_rows;
-            const gpu::metal::Access acc[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-            const size_t sz[3] = {0u, dv_bytes, size_t(active_rows) * row_bytes};
-            run_dmtp("dmtp_gather_rows", a, impl_->cs, {uint32_t(active_rows), 1, 1}, 256,
-                     {a.p, 3, true, nullptr, acc, sz});
-            cudaStreamSynchronize(impl_->cs);
-        } catch (const std::exception& ex) {
-            err = std::string("dmtp_poly: head row gather failed: ") + ex.what();
-            return false;
+        if (head_type != 0u && head_type != 30u) {
+            // In-place zero-copy indexed head via mmvq_rows_indexed() (saves 170-415 MiB vs gathering head_sub).
+            impl_->head_w = head_w_dev;
+            impl_->head_indexed = true;
+        } else {
+            const size_t row_bytes = (head_type == 0u) ? (size_t(N) * 4u) : (size_t(N) * 2u);
+            impl_->head_sub = impl_->dmalloc(size_t(active_rows) * row_bytes, err, "dmtp head sub");
+            if (!impl_->head_sub) return false;
+            try {
+                DmtpArgs a;
+                a.p[0] = head_w_dev;
+                a.p[1] = impl_->dvocab;
+                a.p[2] = impl_->head_sub;
+                a.i64[0] = (int64_t) row_bytes;
+                a.i64[1] = active_rows;
+                const gpu::metal::Access acc[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+                const size_t sz[3] = {0u, dv_bytes, size_t(active_rows) * row_bytes};
+                run_dmtp("dmtp_gather_rows", a, impl_->cs, {uint32_t(active_rows), 1, 1}, 256,
+                         {a.p, 3, true, nullptr, acc, sz});
+                cudaStreamSynchronize(impl_->cs);
+            } catch (const std::exception& ex) {
+                err = std::string("dmtp_poly: head row gather failed: ") + ex.what();
+                return false;
+            }
+            impl_->head_w = impl_->head_sub;
         }
-        impl_->head_w = impl_->head_sub;
     } else {
         impl_->head_w = head_w_dev;
     }
@@ -2107,6 +2200,10 @@ bool DmtpDrafter::prepare(std::string& err) {
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
     const auto t0 = Clock::now();
     if (impl_->graphs_on && impl_->head_bound && impl_->t1_tok_src && impl_->t1_prob_src && impl_->h_mtp_src) {
+        const auto live_head_planar_fmt = impl_->head_planar_fmt_live();
+        if (impl_->draft_graph && impl_->draft_graph_head_planar_fmt != live_head_planar_fmt) {
+            impl_->drop_graphs();
+        }
         if (!impl_->capture_draft_graph(err)) return false;
     }
     ms_capture += ms_since(t0);
@@ -2223,6 +2320,10 @@ bool DmtpDrafter::draft_launch(int64_t pos, int32_t anchor, int32_t t1_host_tok,
     }
 
     if (impl_->graphs_on) {
+        const auto live_head_planar_fmt = impl_->head_planar_fmt_live();
+        if (impl_->draft_graph && impl_->draft_graph_head_planar_fmt != live_head_planar_fmt) {
+            impl_->drop_graphs();
+        }
         if (!impl_->draft_graph && !impl_->capture_draft_graph(err)) return false;
         cudaEventRecord(impl_->ev_t0, impl_->cs);
         if (cudaGraphLaunch(impl_->draft_graph, impl_->cs) != cudaSuccess) {

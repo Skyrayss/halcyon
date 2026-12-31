@@ -493,6 +493,7 @@ bool BasinKvPool::is_initialized() const noexcept { return false; }
 bool BasinKvPool::is_using_uva() const noexcept { return false; }
 const BasinKvConfig& BasinKvPool::config() const noexcept { return impl_->cfg; }
 BasinKvFootprint BasinKvPool::footprint() const noexcept { return {}; }
+uint64_t BasinKvPool::vram_bytes() const noexcept { return 0; }
 void BasinKvPool::reset_all(void*) {}
 void BasinKvPool::reset_layer(int32_t, void*) {}
 void BasinKvPool::truncate_all(int32_t, void*) {}
@@ -528,11 +529,11 @@ void BasinKvPool::materialize_blocks_f16(int32_t, const int32_t*, int32_t, uint1
 void BasinKvPool::append_decode_token_f32(int32_t, const float*, const float*, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
-void BasinKvPool::submit_lookahead_f32(int32_t, const float*, void*, int32_t) {
+void BasinKvPool::submit_lookahead_f32(int32_t, const float*, void*, int32_t, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 float* BasinKvPool::external_scores_buffer(int32_t) const noexcept { return nullptr; }
-void BasinKvPool::submit_select_from_scores(int32_t, const float*, void*, int32_t) {
+void BasinKvPool::submit_select_from_scores(int32_t, const float*, void*, int32_t, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void basinkv_qsa_reduce_blocks(const float*, int32_t, float*, int32_t, int32_t, int32_t, int32_t, void*) {
@@ -541,7 +542,7 @@ void basinkv_qsa_reduce_blocks(const float*, int32_t, float*, int32_t, int32_t, 
 void BasinKvPool::append_decode_token_graph_f32(int32_t, const float*, const float*, const long long*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
-void BasinKvPool::submit_lookahead_graph_f32(int32_t, const float*, void*, int32_t) {
+void BasinKvPool::submit_lookahead_graph_f32(int32_t, const float*, void*, int32_t, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::export_rows_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {

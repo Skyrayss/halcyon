@@ -4,7 +4,10 @@
 // poly_norm's arithmetic, so that native_add_rms_norm_q8_1() and the launches it stands for agree.
 #include "inkling2_kernels.hpp"
 
+#include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
+#include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -39,6 +42,22 @@ const std::string& flash_source() {
     return s;
 }
 
+bool ink_flash_mpp_ready() noexcept {
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    static const bool ready = [] {
+        try {
+            const std::string& flash = flash_source();
+            std::string error;
+            return strata::poly::metal_detail::pipeline("poly_inkling_flash", flash.c_str(), "ink_flash_128_direct", error) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_inkling_flash", flash.c_str(), "ink_flash_128_direct_ring", error) != nullptr &&
+                   strata::poly::metal_detail::pipeline("poly_inkling_flash", flash.c_str(), "ink_flash_128_g_3_0", error) != nullptr;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ready;
+}
+
 template <class A>
 void run(const char* name, const A& a, void* stream, gpu::metal::Grid groups, uint32_t threads, size_t shared = 0,
          gpu::metal::Resources res = {}) {
@@ -50,7 +69,7 @@ uint32_t blocks(size_t n, uint32_t per) { return uint32_t((n + per - 1) / per); 
 
 uint32_t pipe_max_threads(const char* name) {
     std::string err;
-    return gpu::metal::max_threads(gpu::metal::pipeline("poly_inkling", source().c_str(), name, err));
+    return gpu::metal::max_threads(strata::poly::metal_detail::pipeline("poly_inkling", source().c_str(), name, err));
 }
 
 // The mix kernels stride by the threadgroup width over at least 3 slots a thread up to 3,072 values (4 above), so a
@@ -92,9 +111,9 @@ void gemv_many(const void* const* w, const float* const* x, float* const* y, con
         total += n_out[j];
     }
     a.n[7] = n_in, a.n[8] = rows, a.n[9] = bf16;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = (bf16 ? 2ULL : 4ULL) * uint64_t(total) * n_in + 4ULL * uint64_t(n_in) * rows + 4ULL * uint64_t(total) * rows;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(rows) * total * n_in});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(rows) * total * n_in);
     }
     run("ink_gemv_set", a, stream, {uint32_t(total), uint32_t(rows), 1}, n_in < 128 ? 32 : sum_threads(n_in) / 4, 0,
         [&]() -> gpu::metal::Resources {
@@ -213,9 +232,9 @@ void mix(const InkStates& states, const float* const* query, int n_query, float*
     a.n[1] = n_query;
     a.n[2] = n_embd;
     a.f[0] = eps;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = 4ULL * uint64_t(rows) * jobs * uint64_t(n_embd) * (states.n + n_query + (norm_out ? 1 : 0));
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::ConvMix, b, 2ULL * uint64_t(rows) * jobs * n_embd * states.n * n_query});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::ConvMix, b, 2ULL * uint64_t(rows) * jobs * n_embd * states.n * n_query);
     }
     const void* refs[70];
     gpu::metal::Access modes[70];
@@ -264,9 +283,9 @@ void ink_norm_many_q8_rows(const float* const* x, const float* const* w, float* 
     for (int j = 0; j < count; ++j) a.p[j] = x[j], a.p[3 + j] = w[j], a.p[6 + j] = y[j], a.p[9 + j] = q8[j];
     a.n[0] = n;
     a.f[0] = eps;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = uint64_t(count) * (8ULL * uint64_t(n) * rows + kernels::native_q8_1_bytes(n, rows));
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 4ULL * uint64_t(count) * n * rows});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 4ULL * uint64_t(count) * n * rows);
     }
     const size_t vec_b = 4ULL * size_t(n) * size_t(rows);
     const size_t w_b = 4ULL * size_t(n);
@@ -296,9 +315,9 @@ void ink_add_norm_q8_rows(float* x, const float* add, const float* w, float* y, 
     a.p[0] = x, a.p[3] = w, a.p[6] = y, a.p[9] = q8, a.p[12] = add;
     a.n[0] = n, a.n[1] = 2;
     a.f[0] = eps;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = 12ULL * uint64_t(n) * rows + kernels::native_q8_1_bytes(n, rows);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 5ULL * uint64_t(n) * rows});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 5ULL * uint64_t(n) * rows);
     }
     const size_t vec_b = 4ULL * size_t(n) * size_t(rows);
     const void* refs[5] = {x, w, y, q8, add};
@@ -340,7 +359,7 @@ bool ink_ctrl_down(const float* const* cur, const float* const* msg, const void*
                    int count, int n_embd, int rank, int rows, void* stream, bool bf16) {
     if (count < 1 || count > 3) throw std::invalid_argument("ink_ctrl_down: 1 to 3 controllers");
     static const int env_pg = [] {   // STRATA_INK_DOWN_ROWS: outputs a threadgroup (1, 2, 4 or 8; 0: auto)
-        const char* v = std::getenv("STRATA_INK_DOWN_ROWS");
+        const char* v = strata::poly::env::env_str("STRATA_INK_DOWN_ROWS");
         const int n = v ? std::atoi(v) : 0;
         return n == 1 || n == 2 || n == 4 || n == 8 ? n : 0;
     }();
@@ -362,9 +381,9 @@ bool ink_ctrl_down(const float* const* cur, const float* const* msg, const void*
         refs[4 * j + 3] = ch[j]; modes[4 * j + 3] = gpu::metal::Access::W; sizes[4 * j + 3] = ch_b;
     }
     a.n[0] = n_embd, a.n[1] = rank, a.n[2] = bf16, a.n[3] = per_group;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = uint64_t(count) * ((bf16 ? 4ULL : 8ULL) * uint64_t(n_embd) * rank + 8ULL * uint64_t(n_embd) * rows);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 4ULL * uint64_t(count) * rows * n_embd * rank});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, b, 4ULL * uint64_t(count) * rows * n_embd * rank);
     }
     run(bf16 ? "ink_ctrl_down_bf16" : "ink_ctrl_down_f32", a, stream, {uint32_t(count * rank / per_group), uint32_t(rows), 1}, 256,
         0, {refs, size_t(4 * count), true, nullptr, modes, sizes});
@@ -409,9 +428,9 @@ void ink_gate_norm_q8_rows(const float* cur, const float* msg, const float* gain
     a.p[0] = cur, a.p[3] = w, a.p[6] = y, a.p[9] = q8, a.p[12] = msg, a.p[13] = gain, a.p[14] = forget, a.p[15] = out;
     a.n[0] = n, a.n[1] = 1;
     a.f[0] = eps;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = 20ULL * uint64_t(n) * rows + kernels::native_q8_1_bytes(n, rows);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, b, 6ULL * uint64_t(n) * rows});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Quantize, b, 6ULL * uint64_t(n) * rows);
     }
     const size_t vec_b = 4ULL * size_t(n) * size_t(rows);
     const void* refs[8] = {cur, w, y, q8, msg, gain, forget, out};
@@ -459,12 +478,12 @@ void ink_control3_gate_rows(const float* const* cur, const float* const* msg, co
     a.n[2] = count;
     a.n[3] = bf16;
     a.n[4] = 1;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t b = uint64_t(count) * ((bf16 ? 4ULL : 8ULL) * uint64_t(n) * rank + 12ULL * uint64_t(n) * rows);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 4ULL * uint64_t(count) * rows * n * rank});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, b, 4ULL * uint64_t(count) * rows * n * rank);
     }
     static const bool fast_ctrl = [] {
-        const char* v = std::getenv("STRATA_METAL_FAST_CTRL");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_FAST_CTRL");
         return !(v && std::string_view(v) == "0");
     }();
     bool use_v4 = fast_ctrl && (rank % 4) == 0 && rank <= 128;
@@ -883,9 +902,9 @@ void ink_qkv(const InkQkv& q, void* stream) {
     a.f[0] = q.qk_thr, a.f[1] = q.rel_thr, a.f[2] = q.alpha, a.f[3] = q.floor, a.f[4] = q.eps;
     a.f[5] = conv_norm(q.kdyn, q.taps), a.f[6] = conv_norm(q.vdyn, q.taps);
     a.pos = q.pos;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t elems = uint64_t(q.n_head) * q.dim + uint64_t(q.n_kv) * q.dim * 2ULL;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, 8ULL * elems, 4ULL * elems});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, 8ULL * elems, 4ULL * elems);
     }
     const size_t kv_b = 4ULL * size_t(q.n_kv) * size_t(q.dim);
     const size_t st_b = kv_b * size_t(q.taps);
@@ -918,9 +937,9 @@ void ink_qkv_win(const InkQkv& q, int rows, float* ksnap, float* vsnap, size_t s
     a.f[5] = conv_norm(q.kdyn, q.taps), a.f[6] = conv_norm(q.vdyn, q.taps);
     a.pos = q.pos;
     a.stride = snap_stride;
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t elems = uint64_t(rows) * (uint64_t(q.n_head) * q.dim + uint64_t(q.n_kv) * q.dim * 2ULL);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, 8ULL * elems, 4ULL * elems});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, 8ULL * elems, 4ULL * elems);
     }
     const size_t kv_b = 4ULL * size_t(rows) * size_t(q.n_kv) * size_t(q.dim);
     const size_t st_b = 4ULL * size_t(q.n_kv) * size_t(q.dim) * size_t(q.taps);
@@ -1078,7 +1097,7 @@ void ink_attend(const InkAttn& c, void* stream) {
     constexpr size_t kRunFloats = size_t(4) << 20;
     const size_t per_run = (size_t) c.rows * c.n_head * (c.dim + 2);
     static const int64_t run_keys = [] {
-        const char* v = std::getenv("STRATA_INK_RUN_KEYS");
+        const char* v = strata::poly::env::env_str("STRATA_INK_RUN_KEYS");
         return v ? (int64_t) std::atoll(v) : (int64_t) 128;
     }();
     int splits = 1;
@@ -1094,7 +1113,7 @@ void ink_attend(const InkAttn& c, void* stream) {
     a.p[9] = splits > 1 ? scratch : nullptr;
     const int per = c.n_head / c.n_kv;
     static const int env_gqa = [] {
-        const char* v = std::getenv("STRATA_INK_GQA");
+        const char* v = strata::poly::env::env_str("STRATA_INK_GQA");
         const int n = v ? std::atoi(v) : 0;
         return (n >= 1 && n <= 4) ? n : 0;
     }();
@@ -1115,7 +1134,7 @@ void ink_attend(const InkAttn& c, void* stream) {
     const int groups = std::max(nh_tile, std::min<int>(most, (int) ((keys + splits * 16 - 1) / (splits * 16))));
     const int most_f = (int) std::min<size_t>(16, size_t(32768) / ((size_t) nh_fused * (c.dim + 2) * 4));
     const int groups_f = std::max(nh_fused, std::min<int>(most_f, (int) ((keys + splits * 16 - 1) / (splits * 16))));
-    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    const bool prof = __builtin_expect(strata::poly::metal_prof_any_active(), 0);
     const size_t kv_row_b = fmt == 0 ? 2ULL * size_t(c.n_kv) * c.dim
                           : fmt == 1 ? ink_kv8_row(c.n_kv, c.dim)
                           : fmt == 2 ? ink_kvq8_row(c.n_kv, c.dim)
@@ -1123,7 +1142,7 @@ void ink_attend(const InkAttn& c, void* stream) {
     auto push_attn = [&]() {
         if (!prof) return;
         const uint64_t b = 8ULL * uint64_t(c.rows) * c.n_head * c.dim + 2ULL * uint64_t(keys) * kv_row_b;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, b, 4ULL * uint64_t(c.rows) * c.n_head * uint64_t(keys) * c.dim});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, b, 4ULL * uint64_t(c.rows) * c.n_head * uint64_t(keys) * c.dim);
     };
     const size_t fused_shared = ((size_t) (splits * groups_f + splits) * nh_fused * (c.dim + 2) * 4 + 15) / 16 * 16;
     const uint32_t fused_th = uint32_t(32 * splits * groups_f);
@@ -1242,18 +1261,12 @@ void ink_attend(const InkAttn& c, void* stream) {
 
 bool ink_attend_batch(const InkAttn& c, void* stream) {
     if (c.rows <= 0) return true;
-    const std::string& flash = flash_source();
-    static const bool ready = [] {
-        std::string error;
-        return gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct", error) != nullptr &&
-               gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_direct_ring", error) != nullptr &&
-               gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), "ink_flash_128_g_3_0", error) != nullptr;
-    }();
-    if (!(ready && gpu::metal::optimize() && c.dim == 128 && c.n_rel == 16 && !c.at && !c.q8 && !c.hot_cap && c.n_kv > 0 &&
+    if (!(ink_flash_mpp_ready() && gpu::metal::optimize() && c.dim == 128 && c.n_rel == 16 && !c.at && !c.q8 && !c.hot_cap && c.n_kv > 0 &&
           c.n_head % c.n_kv == 0)) {
         ink_attend(c, stream);
         return true;
     }
+    const std::string& flash = flash_source();
     const int fmt = c.kvq4 ? 3 : c.kvq8 ? 2 : c.kv8 ? 1 : 0;
     const int per = c.n_head / c.n_kv;
     const int g_tile = std::min(per, 4), n_gqa = (per + g_tile - 1) / g_tile;
@@ -1266,14 +1279,14 @@ bool ink_attend_batch(const InkAttn& c, void* stream) {
     a.pos = c.pos;
     const int64_t first = c.window > 0 ? std::max<int64_t>(0, c.pos - c.window + 1) : 0;
     const int64_t keys = c.pos + c.rows - first;
-    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    const bool prof = __builtin_expect(strata::poly::metal_prof_any_active(), 0);
     if (prof) {
         const size_t kv_row_b = fmt == 0 ? 2ULL * size_t(c.n_kv) * c.dim
                               : fmt == 1 ? ink_kv8_row(c.n_kv, c.dim)
                               : fmt == 2 ? ink_kvq8_row(c.n_kv, c.dim)
                                          : ink_kvq4_row(c.n_kv, c.dim);
         const uint64_t b = 8ULL * uint64_t(c.rows) * c.n_head * c.dim + 2ULL * uint64_t(keys) * kv_row_b;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, b, 4ULL * uint64_t(c.rows) * c.n_head * uint64_t(keys) * c.dim});
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, b, 4ULL * uint64_t(c.rows) * c.n_head * uint64_t(keys) * c.dim);
     }
     const gpu::metal::Access mf[8] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1297,10 +1310,21 @@ bool ink_attend_batch(const InkAttn& c, void* stream) {
 bool ink_kv8_ok() { return true; }
 
 void ink_warmup() {
+    if (!metal_detail::metal_force_m3_enabled()) {
+        static const bool warmed_flash = [] {
+            try {
+                const std::string& flash = flash_source();
+                std::string err;
+                for (const char* fk : {"ink_flash_128_direct", "ink_flash_128_direct_ring", "ink_flash_128_g_3_2", "ink_flash_128_g_3_3"})
+                    strata::poly::metal_detail::pipeline("poly_inkling_flash", flash.c_str(), fk, err);
+            } catch (...) {
+            }
+            return true;
+        }();
+        (void) warmed_flash;
+    }
     static const bool warmed = [] {
         std::string err;
-        for (const char* fk : {"ink_flash_128_direct", "ink_flash_128_direct_ring", "ink_flash_128_g_3_2", "ink_flash_128_g_3_3"})
-            gpu::metal::pipeline("poly_inkling_flash", flash_source().c_str(), fk, err);
         for (const char* k : {"ink_mix", "ink_norm_q8", "ink_ctrl_down_bf16", "ink_ctrl_down_f32",
                               "ink_control3_gate_bf16", "ink_control3_gate_f32", "ink_gemv_set", "ink_cat_norm",
                               "ink_gate", "ink_conv_few", "ink_conv_rows", "ink_conv_tail", "ink_moe_conv_add",
@@ -1312,7 +1336,7 @@ void ink_warmup() {
                               "ink_attn_128_fused_1h_0", "ink_attn_128_fused_g_1_0", "ink_attn_128_fused_g_3_0",
                               "ink_attn_128_sg8_1h_0", "ink_attn_128_sg8_g_1_0", "ink_attn_128_sg8_g_3_0", "ink_attn_join_sg8",
                               "ink_attn_128_sg_rows_1h_0", "ink_attn_128_sg_rows_g_3_0", "ink_attn_join_sg_rows"})
-            gpu::metal::pipeline("poly_inkling", source().c_str(), k, err);
+            strata::poly::metal_detail::pipeline("poly_inkling", source().c_str(), k, err);
         return true;
     }();
     (void) warmed;
@@ -1624,7 +1648,7 @@ void ds_screen_pack(const void* w, int n_in, int64_t n_rows, void* copy, void* s
         for (const char* k : {"ds_scr_base", "ds_scr_base_3", "ds_scr_base_7", "ds_scr_step", "ds_scr_final", "ds_part",
                               "ds_join", "ds_rope", "ds_elem", "ds_mix", "ds_scr_order", "ds2_cat", "ds2_conv",
                               "ds2_topk_part", "ds2_topk_merge", "ds2_screen_final", "ds2_select", "ds_accept_embed"})
-            gpu::metal::pipeline("poly_inkling", source().c_str(), k, err);
+            strata::poly::metal_detail::pipeline("poly_inkling", source().c_str(), k, err);
         return true;
     }();
     (void) warmed;

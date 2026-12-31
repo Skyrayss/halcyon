@@ -37,6 +37,13 @@ size_t act_bytes(int64_t rows, int64_t cols) noexcept;
 /// Pointer to the fp32 block scales [cols / 32][act_scale_ld(rows)] inside `act`.
 float* act_scales(void* act, int64_t rows, int64_t cols) noexcept;
 
+/// Group-aware activation buffer bytes (`gsize` in {32, 128, 256}; `cols` a multiple of `gsize`):
+/// int8 codes [rows][cols] (16-byte padded), followed by coalesced fp32 scales [cols / gsize][act_scale_ld(rows)].
+size_t act_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept;
+
+/// Pointer to the fp32 block scales [cols / gsize][act_scale_ld(rows)] inside `act`.
+float* act_scales_grp(void* act, int64_t rows, int64_t cols) noexcept;
+
 /// Exact byte size of a [rows x cols] Q8_0 matrix in q8_planes layout (identical to raw Q8_0: 0 extra persistent VRAM):
 /// int8 codes [rows][cols], followed by row-major fp16 scales [rows][cols / 32].
 inline size_t q8_planes_bytes(int64_t rows, int64_t cols) noexcept {
@@ -45,6 +52,24 @@ inline size_t q8_planes_bytes(int64_t rows, int64_t cols) noexcept {
 
 /// Bytes of transposed fp16 weight block scales [cols / 32][scale_plane_ld(rows)].
 size_t scale_plane_bytes(int64_t rows, int64_t cols) noexcept;
+
+/// Group-aware bytes of transposed fp16 weight block scales [cols / gsize][scale_plane_ld(rows)].
+size_t scale_plane_bytes_grp(int64_t rows, int64_t cols, int gsize) noexcept;
+
+/// Effective block-group size for q8 prefill GEMM: 32 (default), 1 (Per-Row), 128, or 256.
+/// Reads STRATA_POLY_Q8_PREFILL_GRP (0/32 -> 32, 1/row/per_row/per-row -> 1, 128 -> 128, 256 -> 256;
+/// unset -> active tier default).
+int q8_prefill_grp() noexcept;
+
+/// True when STRATA_POLY_Q8_PREFILL_GRP (or test override) explicitly selects a grouped/per-row WS-TMA mode (1/128/256).
+bool q8_prefill_grp_explicit_ws() noexcept;
+
+/// Test override for STRATA_POLY_Q8_PREFILL_GRP: -1 = read env/tier, 0/32 = force 32, 1 = force Per-Row,
+/// 128 = force 128, 256 = force 256.
+void q8_prefill_grp_override(int gsize) noexcept;
+
+/// True when the active GPU is CUDA SM80+ and supports block-grouped G128/G256 q8_planes prefill GEMM.
+bool gemm_grp_supported(int gsize) noexcept;
 
 /// True when STRATA_POLY_Q8_TC is enabled (default ON on SM80+, =0 rolls back; or overridden via q8_tc_override).
 bool q8_tc_enabled() noexcept;
@@ -58,6 +83,63 @@ bool q8_planes_enabled() noexcept;
 
 /// Test override for STRATA_POLY_Q8_PLANES: -1 = read env, 0 = force OFF, 1 = force ON.
 void q8_planes_override(int mode) noexcept;
+
+/// True when STRATA_POLY_Q8P_WIDE_TC opt-in wide COLS=32/64 q8_planes INT8 TC decode is enabled
+/// (default OFF; =1 on CUDA SM80+ lifts mmvq_multi and mmvq_swiglu_q8_1 ceilings from 16 to 64).
+bool q8p_wide_tc_enabled() noexcept;
+
+/// Test override for STRATA_POLY_Q8P_WIDE_TC: -1 = read env, 0 = force OFF, 1 = force ON.
+void q8p_wide_tc_override(int mode) noexcept;
+
+namespace detail {
+
+inline constexpr bool q8_tma_bk64_ascii_ieq(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+        const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+}  // namespace detail
+
+/// Strict ASCII case-insensitive opt-in env parser for STRATA_POLY_Q8_TMA_BK64:
+/// accepts only "1", "true", "on", "yes" (default false).
+inline constexpr bool parse_q8_tma_bk64_env(const char* val) noexcept {
+    if (!val || !*val) return false;
+    return detail::q8_tma_bk64_ascii_ieq(val, "1") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "true") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "on") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "yes");
+}
+
+/// True when STRATA_POLY_Q8_TMA_BK64 opt-in BK=64 2-CTA/SM SM90+ TMA q8_planes prefill GEMM is enabled
+/// (default OFF; =1/true/on/yes on CUDA; always false on HIP/Metal/SYCL).
+bool q8_tma_bk64_enabled() noexcept;
+
+/// Test override for STRATA_POLY_Q8_TMA_BK64: -1 = read env, 0 = force OFF, 1 = force ON.
+void q8_tma_bk64_override(int mode) noexcept;
+
+/// Strict ASCII case-insensitive opt-in env parser for STRATA_POLY_Q8_TMA_BK64_NARROW:
+/// accepts only "1", "true", "on", "yes" (default false).
+inline constexpr bool parse_q8_tma_bk64_narrow_env(const char* val) noexcept {
+    if (!val || !*val) return false;
+    return detail::q8_tma_bk64_ascii_ieq(val, "1") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "true") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "on") ||
+           detail::q8_tma_bk64_ascii_ieq(val, "yes");
+}
+
+/// True when STRATA_POLY_Q8_TMA_BK64_NARROW opt-in small-SM (sm_count <= 64) narrow-M BK=64 TMA
+/// promotion is enabled (default OFF; always false on HIP/Metal/SYCL).
+bool q8_tma_bk64_narrow_enabled() noexcept;
+
+/// Test override for STRATA_POLY_Q8_TMA_BK64_NARROW: -1 = read env, 0 = force OFF, 1 = force ON.
+void q8_tma_bk64_narrow_override(int mode) noexcept;
 
 /// Pointer to the row-major FP16 scales plane inside a packed q8_planes buffer [rows x cols].
 inline const uint16_t* q8_planes_scales(const void* planes, int64_t rows, int64_t cols) noexcept {
@@ -76,8 +158,25 @@ struct DecodeMat {
 /// Pre-warms dynamic shared memory attributes for q8_planes decode kernels on an idle device (CUDA Graph capture safe).
 void warm_mmvq() noexcept;
 
+/// Pre-warms dynamic shared memory attributes for wide COLS=32/64 q8_planes INT8 TC decode kernels on `dev`
+/// (`dev < 0` uses the active CUDA device). Call before CUDA Graph capture so cudaFuncSetAttribute never runs inside capture.
+void warmup_wide_tc(int dev) noexcept;
+
+/// Pre-warms SMEM opt-in and per-(device, stream) 1 MiB scratch for opt-in Split-K=4 shared-expert SwiGLU
+/// (`STRATA_POLY_CUDA_LOW_CTA_OCC=1`). No-op (0 B VRAM) when OFF or on non-CUDA builds; capture-safe.
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+inline void warm_shexp_splitk(void*) noexcept {}
+inline void release_shexp_splitk(void* = nullptr) noexcept {}
+#else
+void warm_shexp_splitk(void* stream) noexcept;
+
+/// Releases per-(device, stream) Split-K=4 shared-expert scratch (`stream == nullptr` frees all streams/devices).
+void release_shexp_splitk(void* stream = nullptr) noexcept;
+#endif
+
 /// Multi-matrix fused q8_planes decode MMVQ (1..kMaxDecodeMats independent matrices sharing `x_q8_1`).
-/// `n_in` must be a multiple of 256; `ncols >= 1` (1..3 via warp DP4A, 4..16 via SM80+ INT8 TC, >16 chunked).
+/// `n_in` must be a multiple of 256; `ncols >= 1` (1..3 via warp DP4A, 4..16 or 4..64 with STRATA_POLY_Q8P_WIDE_TC=1
+/// via SM80+ INT8 TC, wider batches chunked).
 void mmvq_multi(const DecodeMat* mats, int n_mats, const void* x_q8_1, int n_in, int ncols, void* stream);
 
 /// Convenience wrapper for a single q8_planes matrix decode MMVQ.
@@ -97,6 +196,28 @@ bool q8_tc_device_supported() noexcept;
 
 enum class TileHint { Auto = 0, Tile64 = 1, Tile128 = 2 };
 
+/// Pure policy selector for 128x128 vs 64x64 prefill GEMM tiling.
+/// Default 128x128 kernels run 1 CTA/SM (512 threads) and engage when the grid fills >= 4 waves.
+/// When the 2-CTA/SM BK=64 TMA kernel is ready and ntok >= 4096, lower the threshold to >= 2 waves
+/// while keeping tiles_128 >= 16 so narrow projections stay on fast 64x64.
+/// When opt-in `allow_narrow_small_sm` is set on small-SM GPUs (sm_count <= 64) with BK=64 TMA ready,
+/// promote narrow projections (tiles_128 >= 3) at ntok >= 2048 to 128x128 BK=64 TMA.
+inline constexpr bool pick_use_128_policy(int64_t ntok, int tiles_128, int sm_count,
+                                          int max_smem_optin, int need_smem_128,
+                                          TileHint hint, bool bk64_tma_ready = false,
+                                          bool allow_narrow_small_sm = false) noexcept {
+    if (max_smem_optin < need_smem_128) return false;
+    if (hint == TileHint::Tile64) return false;
+    if (hint == TileHint::Tile128) return true;
+    if (allow_narrow_small_sm && bk64_tma_ready && sm_count > 0 && sm_count <= 64 && ntok >= 2048 && tiles_128 >= 3) {
+        return true;
+    }
+    const int64_t tok_128 = (ntok + 127) / 128;
+    const int64_t min_waves = (bk64_tma_ready && ntok >= 4096) ? 2 : 4;
+    return (ntok >= 256 && tiles_128 >= 16 &&
+            tok_128 * static_cast<int64_t>(tiles_128) >= min_waves * static_cast<int64_t>(sm_count));
+}
+
 /// Optional test override to force 64x64 or 128x128 tile selection (Auto = heuristic).
 void set_tile_hint(TileHint hint) noexcept;
 TileHint tile_hint() noexcept;
@@ -107,6 +228,19 @@ enum class Epilogue { Store = 0, Add = 1, StoreBF16 = 2 };
 /// Quantizes FP32 activation rows (`ld` floats apart, `cols` a multiple of 32) into per-32 INT8 planes +
 /// zero-padded coalesced FP32 scales [cols / 32][act_scale_ld(rows)].
 void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+
+/// Quantizes `slice_rows` FP32 rows of `x` (`ld` floats apart) into rows [row_offset, row_offset + slice_rows)
+/// of a `total_rows`-row prefill_q8 activation plane `act` (bit-exact with quantize_f32; caller invokes
+/// zero_act_scale_tail() once all slices are populated).
+void quantize_f32_slice(const float* x, int64_t slice_rows, int64_t row_offset, int64_t total_rows,
+                        int64_t cols, int64_t ld, void* act, void* stream);
+
+/// Zeroes padded tail rows [rows, act_scale_ld(rows)) of the FP32 scale plane inside `act`.
+void zero_act_scale_tail(void* act, int64_t rows, int64_t cols, void* stream);
+
+/// Group-aware FP32 activation quantizer (`gsize` in {32, 128, 256}; `cols` a multiple of `gsize`).
+/// For `gsize == 32` delegates to quantize_f32(); for `128`/`256` uses 1 warp per group with zero tail-row scale padding.
+void quantize_f32_grp(const float* x, int64_t rows, int64_t cols, int64_t ld, int gsize, void* act_out, void* stream);
 
 /// Quantizes FP16 (`bf16 == false`) or BF16 (`bf16 == true`) activation rows into per-32 INT8 planes.
 void quantize_h16(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
@@ -132,6 +266,11 @@ bool repack_q8_0_to_planes_inplace(void* buf, int64_t rows, int64_t cols,
 /// Inverse repack from q8_planes layout back to raw ggml Q8_0 blocks (for roundtrip verification).
 void unpack_planes_to_q8_0(const void* planes, int64_t rows, int64_t cols, void* blocks, void* stream);
 
+/// Dequantizes a q8_planes matrix [n_out][n_in] directly into contiguous row-major BF16 [n_out][n_in],
+/// bit-exact with strata::kernels::dequant_bf16(GGML_TYPE_Q8_0, ...).
+/// Returns false (fail-closed, no launch) on invalid arguments, misaligned pointers, or non-CUDA builds.
+bool dequant_planes_to_bf16(const void* planes, int n_out, int n_in, void* dst_bf16, void* st);
+
 /// Pre-unpacked weight segment: int8 codes `w` [rows][w_cols] and coalesced transposed FP16 scales `w_scales_t`
 /// [w_cols / 32][scale_plane_ld(rows)].
 struct Segment {
@@ -141,6 +280,8 @@ struct Segment {
     float* dst = nullptr;
     int64_t ld_dst = 0;
     float out_scale = 1.0f;
+    const float* row_gate = nullptr;  ///< optional per-token sigmoid multiplier: dst[tk, :] *= 1/(1+expf(-row_gate[tk]))
+    int epi_override = -1;            ///< optional per-segment Epilogue override (-1 = use launch epi)
 };
 
 /// Direct raw Q8_0 weight segment (34-byte ggml block_q8_0 rows, 0 extra VRAM / 0 weight scratch).
@@ -150,6 +291,8 @@ struct Q80Segment {
     float* dst = nullptr;
     int64_t ld_dst = 0;
     float out_scale = 1.0f;
+    const float* row_gate = nullptr;  ///< optional per-token sigmoid multiplier: dst[tk, :] *= 1/(1+expf(-row_gate[tk]))
+    int epi_override = -1;            ///< optional per-segment Epilogue override (-1 = use launch epi)
 };
 
 /// Runs 1..3 pre-unpacked q8_planes weight segments against one quantized activation plane in a single launch.
@@ -157,10 +300,16 @@ struct Q80Segment {
 bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows,
                     Epilogue epi, void* stream);
 
+/// Runs 1..3 block-grouped (`gsize` in {32, 128, 256}) q8_planes weight segments against one quantized activation
+/// plane in a single launch. For `gsize == 32` delegates to gemm_segmented(); for `128`/`256` runs in-place
+/// INT32-accumulated 128x128 BK=128 IMMA (4 or 8 IMMAs per FP32 rescale). Returns false on unsupported preconditions.
+bool gemm_grp_segmented(const Segment* segs, int nseg, int64_t k_cols, const void* act, int64_t ntok,
+                        int gsize, Epilogue epi, void* stream);
+
 /// Convenience wrapper for a single pre-unpacked q8_planes matrix.
 bool gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols,
           const void* act, int64_t rows, float* dst, int64_t ld_dst,
-          Epilogue epi, void* stream, float out_scale = 1.0f);
+          Epilogue epi, void* stream, float out_scale = 1.0f, const float* row_gate = nullptr);
 
 /// Runs 1..3 raw Q8_0 weight segments directly on INT8 Tensor Cores (unpacking Q8_0 blocks on the fly into SMEM
 /// INT8 planes with 0 weight scratch and 0 DRAM repack overhead).
@@ -169,7 +318,8 @@ bool gemm_q8_0_segmented(const Q80Segment* seg, int nseg, int64_t w_cols, const 
 
 /// Convenience wrapper for a single raw Q8_0 matrix.
 bool gemm_q8_0(const void* blocks, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,
-               float* dst, int64_t ld_dst, Epilogue epi, void* stream, float out_scale = 1.0f);
+               float* dst, int64_t ld_dst, Epilogue epi, void* stream, float out_scale = 1.0f,
+               const float* row_gate = nullptr);
 
 }  // namespace strata::poly::prefill_q8
 

@@ -1,0 +1,1131 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>雨夜便利店 · 街角微缩模型</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0a0e1c;
+    font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
+    -webkit-user-select:none;user-select:none;touch-action:none;}
+  #cv{display:block;width:100vw;height:100vh;cursor:grab;}
+  #cv.drag{cursor:grabbing;}
+  #ui{position:fixed;right:14px;bottom:14px;z-index:10;display:flex;flex-direction:column;align-items:flex-end;gap:6px;}
+  #fold{width:30px;height:30px;border:none;border-radius:9px;background:rgba(14,17,28,.62);
+    color:#cdd6e6;font-size:15px;line-height:1;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);}
+  #rows{display:flex;flex-direction:column;gap:6px;background:rgba(14,17,28,.62);border-radius:12px;
+    padding:7px;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);transition:opacity .25s,transform .25s;}
+  #rows.closed{opacity:0;transform:translateY(8px);pointer-events:none;}
+  .row{display:flex;gap:5px;}
+  .row button{min-width:34px;height:30px;border:none;border-radius:8px;background:rgba(255,255,255,.07);
+    color:#c6d0e0;font-size:13px;cursor:pointer;padding:0 8px;}
+  .row button.on{background:#3d6d8f;color:#eaf4ff;box-shadow:0 0 10px rgba(110,190,255,.35);}
+  .row button:active{transform:scale(.94);}
+  #hint{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:9;color:rgba(210,220,235,.75);
+    font-size:12px;letter-spacing:.05em;background:rgba(14,17,28,.45);padding:5px 12px;border-radius:10px;
+    pointer-events:none;animation:hintfade 1s 7s forwards;}
+  @keyframes hintfade{to{opacity:0;}}
+  @media (max-width:520px){
+    #ui{right:10px;bottom:10px;}
+    .row button{min-width:38px;height:34px;font-size:14px;}
+    #hint{font-size:11px;bottom:12px;}
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="ui">
+  <div id="rows">
+    <div class="row" id="wrow">
+      <button data-w="sun">晴</button>
+      <button data-w="rain" class="on">雨</button>
+      <button data-w="snow">雪</button>
+      <button data-w="wind">风</button>
+    </div>
+    <div class="row" id="trow">
+      <button data-t="morning">朝</button>
+      <button data-t="dusk">夕</button>
+      <button data-t="night" class="on">夜</button>
+    </div>
+  </div>
+  <button id="fold">≡</button>
+</div>
+<div id="hint">拖拽旋转 · 滚轮/双指缩放 · 双击复位 · 1-4 天气 / Z X C 时间</div>
+<script>
+"use strict";
+/* =====================================================================
+   雨夜便利店 · 街角微缩三维模型
+   手写小型 3D 引擎（Canvas2D 画家算法 + 三渲二卡通着色），零外部依赖。
+   ===================================================================== */
+
+/* ---------- 基础工具 ---------- */
+const V=(x,y,z)=>[x,y,z];
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const add=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]];
+const mul=(a,s)=>[a[0]*s,a[1]*s,a[2]*s];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const norm=a=>{const l=Math.hypot(a[0],a[1],a[2])||1;return[a[0]/l,a[1]/l,a[2]/l];};
+const lerp=(a,b,k)=>a+(b-a)*k;
+const lerp3=(a,b,k)=>[lerp(a[0],b[0],k),lerp(a[1],b[1],k),lerp(a[2],b[2],k)];
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+let _seed=20261231;
+const rnd=()=>{_seed=(_seed*16807)%2147483647;return(_seed-1)/2147483646;};
+const R=(a,b)=>a+rnd()*(b-a);
+
+/* ---------- 画布 ---------- */
+const cv=document.getElementById("cv"),ctx=cv.getContext("2d");
+let W=0,H=0,DPR=1;
+function resize(){
+  DPR=Math.min(2,window.devicePixelRatio||1);
+  W=window.innerWidth;H=window.innerHeight;
+  cv.width=Math.round(W*DPR);cv.height=Math.round(H*DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener("resize",resize);resize();
+
+/* ---------- 相机 ---------- */
+const cam={az:0.68,el:0.33,dist:27.5,target:[-0.4,1.2,-0.6],fov:0.74};
+const camHome={az:0.68,el:0.33,dist:27.5};
+function camBasis(){
+  const ce=Math.cos(cam.el),se=Math.sin(cam.el);
+  const cp=[cam.target[0]+cam.dist*ce*Math.sin(cam.az),
+            cam.target[1]+cam.dist*se,
+            cam.target[2]+cam.dist*ce*Math.cos(cam.az)];
+  const f=norm(sub(cam.target,cp));
+  const r=norm(cross(f,[0,1,0]));
+  const u=cross(r,f);
+  return{cp,f,r,u};
+}
+function fscale(){return(Math.min(W,H)/2)/Math.tan(cam.fov/2);}
+function project(p,B){
+  const d=sub(p,B.cp);
+  const z=dot(d,B.f);
+  if(z<0.25)return null;
+  const s=fscale();
+  return[W/2+dot(d,B.r)*s/z, H/2-dot(d,B.u)*s/z, z];
+}
+
+/* ---------- 场景面片构建 ---------- */
+const F=[];           // 静态面
+const DYN=[];         // 每帧动态面
+function face(v,c,o){const f={v,c,o:o||{}};F.push(f);return f;}
+function quad(a,b,c,d,col,o){return face([a,b,c,d],col,o);}
+function qdyn(a,b,c,d,col,o){const f={v:[a,b,c,d],c,o:o||{}};DYN.push(f);return f;}
+function groundQuad(x0,z0,x1,z1,y,col,o){ // 法线朝上
+  return face([V(x0,y,z1),V(x1,y,z1),V(x1,y,z0),V(x0,y,z0)],col,o||{decal:1});
+}
+function box(x0,y0,z0,x1,y1,z1,c,o){
+  o=o||{};
+  const fc=o.fc||{};
+  const P=(x,y,z)=>V(x,y,z);
+  if(!o.nobottom) face([P(x0,y0,z0),P(x1,y0,z0),P(x1,y0,z1),P(x0,y0,z1)],fc.ny||c,o);
+  face([P(x1,y0,z0),P(x1,y1,z0),P(x1,y1,z1),P(x1,y0,z1)],fc.px||c,o);
+  face([P(x0,y0,z1),P(x0,y1,z1),P(x0,y1,z0),P(x0,y0,z0)],fc.nx||c,o);
+  if(!o.notop)face([P(x0,y1,z1),P(x1,y1,z1),P(x1,y1,z0),P(x0,y1,z0)],fc.py||c,o);
+  face([P(x0,y0,z1),P(x1,y0,z1),P(x1,y1,z1),P(x0,y1,z1)],fc.pz||c,o);
+  face([P(x1,y0,z0),P(x0,y0,z0),P(x0,y1,z0),P(x1,y1,z0)],fc.nz||c,o);
+}
+function cyl(cx,cz,y0,y1,r,c,segs,o){
+  segs=segs||10;o=o||{};
+  const ring=[];
+  for(let i=0;i<segs;i++){const a=i/segs*Math.PI*2;ring.push([cx+r*Math.cos(a),cz+r*Math.sin(a)]);}
+  for(let i=0;i<segs;i++){
+    const j=(i+1)%segs;
+    face([V(ring[i][0],y0,ring[i][1]),V(ring[i][0],y1,ring[i][1]),
+          V(ring[j][0],y1,ring[j][1]),V(ring[j][0],y0,ring[j][1])],c,Object.assign({nocull:1},o));
+  }
+  const top=[V(cx,y1,cz)];
+  for(let i=segs-1;i>=0;i--)top.push(V(ring[i][0],y1,ring[i][1]));
+  face(top,c,Object.assign({nocull:1},o));
+}
+function polyXZ(cx,cz,y,r,segs,c,o){ // 水平圆盘（地贴/水坑）
+  const v=[V(cx,y,cz)];
+  for(let i=0;i<segs;i++){const a=i/segs*Math.PI*2;v.push(V(cx+r*Math.cos(a),y,cz+r*Math.sin(a)));}
+  return face(v,c,Object.assign({decal:1,nocull:1,noOut:1},o||{}));
+}
+
+/* ---------- 调色 ---------- */
+const C={
+  asphalt:[56,60,70], walk:[118,122,132], lot:[96,100,110], alley:[80,82,90],
+  curb:[148,150,158], lineY:[212,180,66], lineW:[224,227,232],
+  storeWall:[235,232,225], roof:[88,94,108], band:[248,248,246],
+  green:[36,150,96], orange:[242,142,44], darkgreen:[22,92,62],
+  glass:[165,195,215], frame:[70,74,84],
+  inFloor:[212,206,194], inCeil:[236,233,227], shelf:[182,186,192], board:[226,228,232],
+  wood:[168,128,88], metal:[120,124,132], dark:[46,50,60],
+  apt:[170,160,144], aptBase:[120,112,100], shop:[152,122,96],
+  hedge:[58,98,58], hedgeTop:[76,124,72], trunk:[92,72,56], leaf:[64,112,64],
+  pole:[92,88,82], rail:[160,164,172]
+};
+const PROD=[[222,82,70],[240,172,62],[92,172,92],[72,122,212],[232,222,92],[182,92,172],[240,142,152],[122,200,190],[248,248,242],[96,104,124],[250,190,120],[140,190,120]];
+
+/* =====================================================================
+   场景搭建（单位：米；底座 22×22）
+   ===================================================================== */
+/* ---- 底座 ---- */
+box(-11,-0.9,-11, 11,-0.02,11, [40,43,52],{fc:{py:[52,55,64]},notop:1});
+/* 地面（沥青） */
+face([V(-11,0,11),V(11,0,11),V(11,0,-11),V(-11,0,-11)],C.asphalt,{road:1,ground:1});
+/* ---- 人行道 / 场地 ---- */
+groundQuad(-11,1.5, 11,3.2, 0.02, C.walk,{decal:1,floor:1});        // 前人行道
+groundQuad(2.5,-11, 4.6,3.2, 0.02, C.walk,{decal:1,floor:1});       // 东侧人行道
+groundQuad(-11,-11, 4.6,-7.5, 0.02, C.lot,{decal:1,floor:1});       // 店后场地
+groundQuad(-8.2,-7, -6.5,1.5, 0.02, C.alley,{decal:1,floor:1});     // 小巷地面
+groundQuad(-11,8.6, 8.6,11, 0.02, [112,116,126],{decal:1,floor:1}); // 对岸人行道
+/* ---- 路缘石 ---- */
+box(-11,0,3.06, 4.6,0.14,3.24, C.curb,{nobottom:1});
+box(8.6,0,3.06, 11,0.14,3.24, C.curb,{nobottom:1});
+box(4.42,0,-11, 4.6,0.14,3.06, C.curb,{nobottom:1});
+box(8.42,0,-11, 8.6,0.14,3.06, C.curb,{nobottom:1});
+box(-11,0,8.6, 8.6,0.14,8.78, C.curb,{nobbottom:1});
+/* ---- 道路标线 ---- */
+for(let x=-10.4;x<=10.4;x+=1.5){ if(x>3.6&&x<9.4)continue;
+  groundQuad(x,5.83, x+0.7,5.97, 0.035, C.lineY,{mark:1}); }
+for(let z=-10.4;z<=2.2;z+=1.5){
+  groundQuad(6.53,z, 6.67,z+0.7, 0.035, C.lineY,{mark:1}); }
+for(let i=0;i<6;i++){ const x0=4.9+i*0.56;
+  groundQuad(x0,0.7, x0+0.42,2.5, 0.035, C.lineW,{mark:1}); }
+/* 停车位（店前） */
+for(const x of[-5.6,-3.6,-1.6]) groundQuad(x,3.5, x+0.12,5.9, 0.035, C.lineW,{mark:1});
+groundQuad(-5.6,5.78, -1.48,5.9, 0.035, C.lineW,{mark:1});
+/* 井盖 */
+polyXZ(0.8,7.0,0.03,0.42,12,[48,50,58]); polyXZ(6.6,-5.2,0.03,0.34,12,[48,50,58]);
+/* 排水沟 */
+groundQuad(-5.9,3.26, -5.1,3.58, 0.03, [40,42,50],{mark:1});
+for(let i=0;i<4;i++)groundQuad(-5.82+i*0.2,3.32, -5.74+i*0.2,3.52, 0.04,[92,96,104],{mark:1});
+groundQuad(4.62,-4.2, 4.94,-3.4, 0.03, [40,42,50],{mark:1});
+/* ---- 水坑（反光） ---- */
+const PUDDLES=[[-4.6,2.35,0.75,0.5],[0.6,2.75,0.6,0.42],[-2.2,5.6,1.15,0.7],
+  [6.3,-1.8,0.8,0.55],[4.15,2.9,0.5,0.4],[-8.9,4.4,0.7,0.5],[1.8,9.4,0.6,0.4]];
+for(const p of PUDDLES){
+  const v=[V(p[0],0.045,p[1])];
+  for(let i=0;i<14;i++){const a=i/14*Math.PI*2;
+    v.push(V(p[0]+p[2]*Math.cos(a),0.045,p[1]+p[3]*Math.sin(a)));}
+  face(v,[40,46,60],{puddle:1,nocull:1,noOut:1});
+}
+/* 门口地垫 */
+groundQuad(-1.3,1.62, 0.9,2.5, 0.03, [72,74,82],{mark:1});
+groundQuad(-1.2,1.72, 0.8,2.4, 0.04, [96,98,108],{mark:1});
+
+/* ---- 便利店主体 ---- */
+const SX0=-6.5,SX1=2.5,SZ0=-7.5,SZ1=1.5,SH=3.6;
+box(SX0,0,SZ0, SX1,SH,SZ0+0.2, C.storeWall);                       // 后墙
+box(SX0,0,SZ0, SX0+0.2,SH,SZ1, C.storeWall);                       // 西墙
+box(SX1-0.2,0,SZ0, SX1,SH,-3.6, C.storeWall);                      // 东墙(后段)
+box(SX1-0.2,2.9,-3.6, SX1,SH,1.4, C.storeWall);                    // 东墙(玻璃上梁)
+box(SX1-0.2,0,-3.6, SX1,0.15,1.4, C.storeWall);                    // 东墙(基座)
+box(SX0,0,SZ1-0.2, SX1,0.15,SZ1, C.storeWall);                     // 前基座
+box(SX0,2.9,SZ1-0.2, SX1,SH,SZ1, C.storeWall);                     // 前上梁
+/* 门框与立柱 */
+box(-1.5,0,1.36, -1.4,2.9,1.5, C.frame); box(1.0,0,1.36, 1.1,2.9,1.5, C.frame);
+box(-6.3,0,1.36, -6.18,2.9,1.5, C.frame); box(2.18,0,1.36, 2.3,2.9,1.5, C.frame);
+box(-1.4,2.8,1.36, 1.0,2.9,1.5, C.frame);                          // 门顶横档
+/* 玻璃（前窗 ×2 + 东侧转角玻璃） */
+quad(V(-6.3,0.15,1.42),V(-1.4,0.15,1.42),V(-1.4,2.8,1.42),V(-6.3,2.8,1.42),C.glass,{glass:1,nocull:1,noOut:1});
+quad(V(1.0,0.15,1.42),V(2.3,0.15,1.42),V(2.3,2.8,1.42),V(1.0,2.8,1.42),C.glass,{glass:1,nocull:1,noOut:1});
+quad(V(2.42,0.15,-3.6),V(2.42,0.15,1.4),V(2.42,2.8,1.4),V(2.42,2.8,-3.6),C.glass,{glass:1,nocull:1,noOut:1});
+/* 玻璃高光斜条 */
+quad(V(-5.6,0.4,1.43),V(-4.9,0.4,1.43),V(-3.4,2.6,1.43),V(-4.1,2.6,1.43),[255,255,255],{alpha:0.06,nocull:1,noOut:1});
+quad(V(2.43,0.6,-2.8),V(2.43,0.6,-2.2),V(2.43,2.5,-0.6),V(2.43,2.5,-1.2),[255,255,255],{alpha:0.05,nocull:1,noOut:1});
+/* 屋顶 + 出檐（滴水沿） */
+box(-7.0,SH,-8.0, 2.95,SH+0.35,2.05, C.roof,{fc:{py:[104,110,124]}});
+box(-7.0,SH+0.35,-8.0, -6.85,SH+0.6,2.05, C.roof,{nobottom:1});
+box(2.8,SH+0.35,-8.0, 2.95,SH+0.6,2.05, C.roof,{nobottom:1});
+box(-7.0,SH+0.35,-8.0, 3.1,SH+0.6,-7.85, C.roof,{nobottom:1});
+/* 屋顶面细分（避免天花板灯箱的画家算法伪影） */
+for(let ix=0;ix<4;ix++)for(let iz=0;iz<3;iz++){
+  const x0=-7.0+ix*2.4875, x1=-7.0+(ix+1)*2.4875;
+  const z0=-8.0+iz*3.35, z1=-8.0+(iz+1)*3.35;
+  face([V(x0,SH+0.352,z1),V(x1,SH+0.352,z1),V(x1,SH+0.352,z0),V(x0,SH+0.352,z0)],[104,110,124],{nocull:1,noOut:1});
+}
+box(-6.2,SH+0.35,-6.6, -5.3,SH+0.85,-5.7, [150,152,158]);          // 屋顶空调
+box(-2.2,SH+0.35,-5.3, 0.8,SH+1.15,-4.7, [70,76,90]);               // 屋顶招牌座
+face([V(-2.1,SH+0.5,-4.69),V(0.7,SH+0.5,-4.69),V(0.7,SH+1.0,-4.69),V(-2.1,SH+1.0,-4.69)],[255,240,200],{emis:0.7});
+face([V(-2.1,SH+0.5,-5.31),V(0.7,SH+0.5,-5.31),V(0.7,SH+1.0,-5.31),V(-2.1,SH+1.0,-5.31)],[255,240,200],{emis:0.5});
+cyl(-4.2,-6.8,SH+0.35,SH+0.75,0.18,[120,124,132],8);               // 通风管
+/* 招牌（发光，会闪烁） */
+box(-6.6,2.95,1.45, 2.6,3.6,1.62, C.band,{emis:0.55});
+const signGreen=face([V(-6.6,3.42,1.63),V(2.6,3.42,1.63),V(2.6,3.56,1.63),V(-6.6,3.56,1.63)],C.green,{emis:1,flick:1});
+const signOrange=face([V(-6.6,3.28,1.63),V(2.6,3.28,1.63),V(2.6,3.40,1.63),V(-6.6,3.40,1.63)],C.orange,{emis:1});
+const signLetters=[];
+{ let x=-5.9;
+  while(x<1.9){ const w=R(0.35,0.7);
+    signLetters.push(face([V(x,3.02,1.63),V(x+w,3.02,1.63),V(x+w,3.22,1.63),V(x,3.22,1.63)],C.darkgreen,{emis:0.9,flick:1}));
+    x+=w+R(0.15,0.3); } }
+/* 转角侧挂灯箱 */
+box(2.5,1.9,1.55, 2.72,3.3,2.35, C.band,{fc:{px:[255,240,205],py:[200,200,196]}});
+face([V(2.73,1.98,1.62),V(2.73,1.98,2.28),V(2.73,3.22,2.28),V(2.73,3.22,1.62)],[255,236,190],{emis:1});
+face([V(2.56,2.1,2.36),V(2.66,2.1,2.36),V(2.66,3.1,2.36),V(2.56,3.1,2.36)],[230,120,60],{emis:0.8});
+/* 店侧空调外机 */
+box(2.52,2.3,-5.6, 2.95,3.0,-4.7, [188,190,194]);
+face([V(2.96,2.42,-5.45),V(2.96,2.42,-4.85),V(2.96,2.88,-4.85),V(2.96,2.88,-5.45)],[70,74,82],{nocull:1});
+/* 公告栏（人行道） */
+box(-3.6,0,2.3, -3.52,1.15,2.38, C.metal); box(-2.68,0,2.3, -2.6,1.15,2.38, C.metal);
+box(-3.62,1.1,2.26, -2.58,2.15,2.42, [96,100,110]);
+face([V(-3.5,1.25,2.43),V(-2.7,1.25,2.43),V(-2.7,2.05,2.43),V(-3.5,2.05,2.43)],[240,210,90],{emis:0.35});
+face([V(-3.5,1.25,2.25),V(-2.7,1.25,2.25),V(-2.7,2.05,2.25),V(-3.5,2.05,2.25)],[120,170,220],{emis:0.3});
+box(-3.66,2.15,2.2, -2.54,2.24,2.48, C.roof);
+
+/* ---- 便利店内部（indoor 暖光） ---- */
+const IN={indoor:1,nocull:1};
+const INF={indoor:1,nocull:1,ifloor:1};
+groundQuad(-6.3,-7.3, 2.3,1.3, 0.06, C.inFloor, INF);               // 店内地面
+/* 店内墙面衬里（恒暖光；单面朝向店内，背面剔除避免从店外遮住内部） */
+face([V(-6.3,0,-7.28),V(2.3,0,-7.28),V(2.3,3.5,-7.28),V(-6.3,3.5,-7.28)],[238,234,226],{indoor:1});
+face([V(-6.28,0,1.3),V(-6.28,0,-7.3),V(-6.28,3.5,-7.3),V(-6.28,3.5,1.3)],[236,232,224],{indoor:1});
+face([V(2.28,0,-7.3),V(2.28,0,-3.6),V(2.28,3.5,-3.6),V(2.28,3.5,-7.3)],[236,232,224],{indoor:1});
+groundQuad(-0.35,-1.0, 0.05,1.2, 0.07, [232,192,64], Object.assign({decal:1,ifloor:1},IN)); // 地面导视
+groundQuad(-4.6,-6.9, -4.2,-2.2, 0.07, [232,192,64], Object.assign({decal:1,ifloor:1},IN));
+face([V(-6.3,3.5,-7.3),V(2.3,3.5,-7.3),V(2.3,3.5,1.3),V(-6.3,3.5,1.3)],C.inCeil,{indoor:1}); // 天花板（法线朝下，从店上剔除）
+/* 天花板灯箱 ×3 */
+for(const[lx,lz]of[[-4.4,-4.8],[-1.6,-1.2],[1.0,0.0]])
+  face([V(lx-0.85,3.47,lz-0.45),V(lx+0.85,3.47,lz-0.45),V(lx+0.85,3.47,lz+0.45),V(lx-0.85,3.47,lz+0.45)],[255,244,210],{emis:1,indoor:1,nocull:1});
+/* 饮料柜（后墙，3 台，发光） */
+for(let i=0;i<3;i++){
+  const x0=-6.1+i*1.7;
+  box(x0,0,-7.3, x0+1.6,2.2,-6.7, [228,230,234], IN);
+  face([V(x0+0.08,0.25,-6.68),V(x0+1.52,0.25,-6.68),V(x0+1.52,2.1,-6.68),V(x0+0.08,2.1,-6.68)],[214,236,252],{emis:0.75,indoor:1,nocull:1});
+  for(let s=0;s<3;s++){
+    face([V(x0+0.12,0.55+s*0.55,-6.66),V(x0+1.48,0.55+s*0.55,-6.66),V(x0+1.48,0.62+s*0.55,-6.66),V(x0+0.12,0.62+s*0.55,-6.66)],[120,130,140],{indoor:1,nocull:1});
+    for(let d=0;d<4;d++){
+      const c=PROD[(i*5+s*2+d)%PROD.length];
+      face([V(x0+0.18+d*0.32,0.66+s*0.55,-6.66),V(x0+0.42+d*0.32,0.66+s*0.55,-6.66),V(x0+0.42+d*0.32,0.98+s*0.55,-6.66),V(x0+0.18+d*0.32,0.98+s*0.55,-6.66)],c,{emis:0.4,indoor:1,nocull:1});
+    }
+  }
+}
+/* 中岛货架 ×2（面向前玻璃） */
+function gondola(zc){
+  box(-5.9,0,zc-0.4, -2.3,0.5,zc+0.4, C.shelf, IN);
+  box(-5.9,1.02,zc-0.38, -2.3,1.1,zc+0.38, C.board, IN);
+  box(-5.9,1.52,zc-0.38, -2.3,1.6,zc+0.38, C.board, IN);
+  box(-5.9,0.5,zc-0.4, -5.82,1.6,zc+0.4, C.shelf, IN);
+  box(-2.38,0.5,zc-0.4, -2.3,1.6,zc+0.4, C.shelf, IN);
+  for(let tier=0;tier<3;tier++){
+    const yb=0.54+tier*0.5;
+    for(let i=0;i<10;i++){
+      const c=PROD[Math.floor(R(0,PROD.length))];
+      const x0=-5.78+i*0.35;
+      face([V(x0,yb,zc+0.41),V(x0+0.3,yb,zc+0.41),V(x0+0.3,yb+0.36,zc+0.41),V(x0,yb+0.36,zc+0.41)],c,{indoor:1,nocull:1});
+    }
+    for(let i=0;i<3;i++){ // 端面（朝东玻璃可见）
+      const c=PROD[Math.floor(R(0,PROD.length))];
+      face([V(-2.29,yb,zc-0.3+i*0.26),V(-2.29,yb,zc-0.1+i*0.26),V(-2.29,yb+0.36,zc-0.1+i*0.26),V(-2.29,yb+0.36,zc-0.3+i*0.26)],c,{indoor:1,nocull:1});
+    }
+  }
+}
+gondola(-4.3); gondola(-2.3);
+/* 西墙货架（朝东） */
+box(-6.28,0,-6.4, -5.95,1.7,-2.2, C.shelf, IN);
+for(let tier=0;tier<3;tier++){
+  const yb=0.3+tier*0.5;
+  box(-6.24,yb,-6.35, -5.98,yb+0.06,-2.25, C.board, IN);
+  for(let i=0;i<10;i++){
+    const c=PROD[Math.floor(R(0,PROD.length))];
+    face([V(-5.94,yb+0.08,-6.3+i*0.4),V(-5.94,yb+0.08,-6.02+i*0.4),V(-5.94,yb+0.42,-6.02+i*0.4),V(-5.94,yb+0.42,-6.3+i*0.4)],c,{indoor:1,nocull:1});
+  }
+}
+/* 关东煮柜台（前右） */
+box(0.3,0,-1.3, 2.2,1.0,-0.3, C.wood, IN);
+face([V(0.34,1.0,-1.26),V(2.16,1.0,-1.26),V(2.16,1.0,-0.34),V(0.34,1.0,-0.34)],[250,220,150],{emis:0.55,indoor:1,nocull:1});
+for(let i=0;i<4;i++)
+  face([V(0.5+i*0.42,1.01,-1.1),V(0.78+i*0.42,1.01,-1.1),V(0.78+i*0.42,1.01,-0.5),V(0.5+i*0.42,1.01,-0.5)],[240,190,110],{emis:0.6,indoor:1,nocull:1});
+face([V(2.28,1.4,-1.2),V(2.28,1.4,-0.4),V(2.28,2.4,-0.4),V(2.28,2.4,-1.2)],[250,240,215],{indoor:1,nocull:1}); // 菜单
+face([V(2.27,1.55,-1.1),V(2.27,1.55,-0.5),V(2.27,2.25,-0.5),V(2.27,2.25,-1.1)],[220,70,60],{emis:0.5,indoor:1,nocull:1});
+/* 收银台 + 咖啡机 */
+box(-2.7,0,0.3, -1.5,0.95,1.1, [122,126,134], IN);
+box(-2.5,0.95,0.45, -1.9,1.25,0.85, [58,62,72], IN);
+face([V(-2.44,1.02,0.86),V(-1.96,1.02,0.86),V(-1.96,1.2,0.86),V(-2.44,1.2,0.86)],[140,220,255],{emis:0.8,indoor:1,nocull:1});
+box(-1.4,0.95,0.5, -1.0,1.55,0.9, [52,54,62], IN);
+face([V(-1.32,1.3,0.91),V(-1.1,1.3,0.91),V(-1.1,1.42,0.91),V(-1.32,1.42,0.91)],[255,120,60],{emis:0.8,indoor:1,nocull:1});
+box(-1.35,0.95,0.95, -1.15,1.15,1.08, [240,240,236], IN);           // 纸杯
+/* 杂志架（东墙内） */
+box(2.1,0,-3.4, 2.3,1.9,-1.8, [92,96,104], IN);
+for(let r=0;r<4;r++)for(let c=0;c<2;c++){
+  const cc=PROD[(r*2+c+3)%PROD.length];
+  face([V(2.08,0.25+r*0.42,-3.3+c*0.75),V(2.08,0.25+r*0.42,-2.75+c*0.75),V(2.08,0.6+r*0.42,-2.75+c*0.75),V(2.08,0.6+r*0.42,-3.3+c*0.75)],cc,{indoor:1,nocull:1});
+}
+/* 海报 / 储物柜 / 后场门 */
+face([V(-0.4,1.5,-7.28),V(0.5,1.5,-7.28),V(0.5,2.5,-7.28),V(-0.4,2.5,-7.28)],[230,80,70],{indoor:1,nocull:1});
+face([V(0.7,1.6,-7.28),V(1.5,1.6,-7.28),V(1.5,2.4,-7.28),V(0.7,2.4,-7.28)],[80,130,220],{indoor:1,nocull:1});
+face([V(-6.28,1.6,-1.5),V(-6.28,1.6,-0.6),V(-6.28,2.5,-0.6),V(-6.28,2.5,-1.5)],[240,200,80],{indoor:1,nocull:1});
+box(0.6,0,-7.3, 1.9,1.8,-6.9, [150,156,166], IN);                   // 储物柜
+face([V(-1.6,0,-7.28),V(-0.6,0,-7.28),V(-0.6,1.9,-7.28),V(-1.6,1.9,-7.28)],[92,98,108],{indoor:1,nocull:1}); // 后场门
+/* 冰淇淋冷柜 */
+box(1.0,0,-3.3, 1.9,0.9,-1.5, [222,226,232], IN);
+face([V(1.06,0.9,-3.24),V(1.84,0.9,-3.24),V(1.84,0.9,-1.56),V(1.06,0.9,-1.56)],[200,230,250],{emis:0.5,indoor:1,nocull:1});
+
+/* ---- 自动贩卖机 ×2 ---- */
+box(2.7,0,-0.6, 3.5,1.9,0.2, [198,58,48]);
+face([V(3.51,0.3,-0.5),V(3.51,0.3,0.1),V(3.51,1.7,0.1),V(3.51,1.7,-0.5)],[255,222,200],{emis:0.85});
+for(let s=0;s<3;s++)face([V(3.52,0.5+s*0.42,-0.44),V(3.52,0.5+s*0.42,0.04),V(3.52,0.72+s*0.42,0.04),V(3.52,0.72+s*0.42,-0.44)],[255,150,120],{emis:0.5});
+face([V(3.51,0.06,-0.4),V(3.51,0.06,0.0),V(3.51,0.24,0.0),V(3.51,0.24,-0.4)],[60,40,36],{nocull:1});
+box(2.7,0,0.4, 3.5,1.9,1.2, [42,92,182]);
+face([V(3.51,0.3,0.5),V(3.51,0.3,1.1),V(3.51,1.7,1.1),V(3.51,1.7,0.5)],[196,228,255],{emis:0.85});
+for(let s=0;s<3;s++)face([V(3.52,0.5+s*0.42,0.56),V(3.52,0.5+s*0.42,1.04),V(3.52,0.72+s*0.42,1.04),V(3.52,0.72+s*0.42,0.56)],[120,180,250],{emis:0.5});
+
+/* ---- 雨伞架 ---- */
+box(1.2,0,1.7, 1.8,0.5,2.3, [92,96,106]);
+cyl(1.35,1.85,0.1,1.1,0.06,[198,60,50],6); cyl(1.65,1.85,0.1,1.1,0.06,[60,120,200],6); cyl(1.5,2.15,0.1,1.1,0.06,[228,178,62],6);
+
+/* ---- 自行车 ---- */
+{
+  const wx=3.35;
+  for(const wz of[-2.6,-1.78]){
+    const v=[V(wx,0.33,wz)];
+    for(let i=0;i<12;i++){const a=i/12*Math.PI*2;v.push(V(wx,0.33+0.33*Math.sin(a),wz+0.33*Math.cos(a)));}
+    face(v,[38,40,48],{nocull:1,noOut:1});
+  }
+  const L=(a,b,w,c)=>DYN.push({line:1,v:[a,b],c:c||[178,58,48],w:w||2.2});
+  L([wx,0.33,-2.6],[wx,0.98,-2.1]); L([wx,0.33,-2.6],[wx,0.5,-2.18]);
+  L([wx,0.98,-2.1],[wx,1.02,-2.52]); L([wx,0.5,-2.18],[wx,1.02,-2.52]);
+  L([wx,0.98,-2.1],[wx,1.12,-2.06],1.6,[40,42,50]);                    // 座垫杆
+  face([V(wx-0.09,1.12,-2.16),V(wx+0.09,1.12,-2.16),V(wx+0.09,1.18,-1.98),V(wx-0.09,1.18,-1.98)],[44,46,54],{nocull:1});
+  face([V(wx-0.13,0.72,-2.62),V(wx+0.13,0.72,-2.62),V(wx+0.13,0.95,-2.4),V(wx-0.13,0.95,-2.4)],[124,128,136],{nocull:1}); // 车筐
+  L([wx,1.02,-2.52],[wx,1.06,-2.6],1.4,[40,42,50]);
+}
+
+/* ---- 路灯 ×3 ---- */
+function streetLamp(x,z,armX,armZ){
+  cyl(x,z,0,3.3,0.07,[74,78,88],8);
+  const hx=x+armX*0.7, hz=z+armZ*0.7;
+  L3D([x,3.25,z],[hx,3.35,hz],2,[74,78,88]);
+  face([V(hx-0.16,3.28,hz-0.16),V(hx+0.16,3.28,hz-0.16),V(hx+0.16,3.4,hz+0.16),V(hx-0.16,3.4,hz+0.16)],[90,94,102],{});
+  face([V(hx-0.13,3.27,hz-0.13),V(hx+0.13,3.27,hz-0.13),V(hx+0.13,3.27,hz+0.13),V(hx-0.13,3.27,hz+0.13)],[255,228,160],{lamp:1,nocull:1,noOut:1});
+  return[hx,3.27,hz];
+}
+const LAMP1=streetLamp(2.9,2.35, 1,-0.2);
+const LAMP2=streetLamp(-3.0,9.35, 0,-1);
+const LAMP3=streetLamp(4.15,-4.6, 1,0.2);
+function L3D(a,b,w,c){DYN.push({line:1,v:[a,b],c:c,w:w});}
+
+/* ---- 电线杆 + 电线（动态摆动） ---- */
+cyl(-9.6,2.5,0,5.5,0.14,C.pole,8);
+box(-9.95,5.0,2.42, -9.25,5.12,2.58, C.pole);
+cyl(4.2,-6.2,0,5.5,0.14,C.pole,8);
+box(3.85,5.0,-6.28, 4.55,5.12,-6.12, C.pole);
+const WIRES=[
+  {a:[-9.6,5.1,2.5], b:[4.2,5.1,-6.2], sag:0.9, n:14, off:[0,0.18,-0.18]},
+  {a:[-9.6,5.1,2.5], b:[4.2,5.1,-6.2], sag:0.9, n:14, off:[0,0.18,0.18]},
+  {a:[-9.6,5.35,2.5], b:[-8.25,5.5,-1.5], sag:0.5, n:8, off:[0,0,0]},
+  {a:[4.2,5.1,-6.2], b:[8.62,4.55,-3.0], sag:0.8, n:12, off:[0,0,0]},
+];
+
+/* ---- 交通信号灯 ---- */
+cyl(4.3,2.85,0,3.0,0.07,[70,74,82],8);
+box(4.16,2.3,2.72, 4.44,3.18,3.0, [38,42,50]);
+const TLAMPS=[
+  face([V(4.24,2.9,3.01),V(4.4,2.9,3.01),V(4.4,3.06,3.01),V(4.24,3.06,3.01)],[120,40,40],{emis:1,nocull:1,noOut:1}),
+  face([V(4.24,2.66,3.01),V(4.4,2.66,3.01),V(4.4,2.82,3.01),V(4.24,2.82,3.01)],[120,100,40],{emis:1,nocull:1,noOut:1}),
+  face([V(4.24,2.42,3.01),V(4.4,2.42,3.01),V(4.4,2.58,3.01),V(4.24,2.58,3.01)],[40,110,60],{emis:1,nocull:1,noOut:1}),
+];
+/* 路牌 */
+cyl(4.5,2.15,0,2.3,0.05,[90,94,102],6);
+face([V(4.28,1.85,2.16),V(4.72,1.85,2.16),V(4.72,2.15,2.16),V(4.28,2.15,2.16)],[70,120,190],{nocull:1});
+face([V(4.51,1.5,1.95),V(4.51,1.5,2.35),V(4.51,1.78,2.35),V(4.51,1.78,1.95)],[60,140,90],{nocull:1});
+/* 停车 P 牌 */
+cyl(-6.0,2.5,0,1.9,0.05,[90,94,102],6);
+face([V(-6.28,1.45,2.51),V(-5.72,1.45,2.51),V(-5.72,2.0,2.51),V(-6.28,2.0,2.51)],[48,108,198],{nocull:1});
+face([V(-6.14,1.58,2.52),V(-6.06,1.58,2.52),V(-6.06,1.9,2.52),V(-6.14,1.9,2.52)],[245,245,248],{nocull:1,noOut:1});
+face([V(-6.14,1.84,2.52),V(-5.92,1.84,2.52),V(-5.92,1.9,2.52),V(-6.14,1.9,2.52)],[245,245,248],{nocull:1,noOut:1});
+face([V(-5.98,1.68,2.52),V(-5.92,1.68,2.52),V(-5.92,1.9,2.52),V(-5.98,1.9,2.52)],[245,245,248],{nocull:1,noOut:1});
+/* 垃圾桶 */
+cyl(4.25,1.9,0,0.72,0.22,[62,110,82],10);
+cyl(4.25,1.9,0.72,0.78,0.24,[48,88,66],10);
+/* 街角护栏 */
+for(let x=-6.3;x<=-2.7;x+=0.9){ cyl(x,3.3,0,0.72,0.045,C.rail,6); }
+L3D([-6.3,0.68,3.3],[-2.7,0.68,3.3],1.6,C.rail);
+L3D([-6.3,0.4,3.3],[-2.7,0.4,3.3],1.6,C.rail);
+
+/* ---- 小巷（店西与公寓之间） ---- */
+box(-8.2,2.95,1.14, -6.5,3.1,1.3, [96,74,56]);                       // 巷门横梁（暖帘为动态面，见 buildDynamic）
+cyl(-7.3,1.3,2.05,2.35,0.13,[255,86,60],8,{emis:0.85});              // 红灯笼
+L3D([-7.3,2.35,1.3],[-7.3,2.6,1.3],1,[60,62,70]);
+box(-7.85,0,0.2, -7.35,0.5,0.7, [150,120,86]);                       // 木箱
+box(-7.75,0.5,0.3, -7.45,0.9,0.6, [136,110,80]);
+face([V(-6.52,1.2,-0.5),V(-6.52,1.2,0.1),V(-6.52,2.0,0.1),V(-6.52,2.0,-0.5)],[230,226,210],{nocull:1}); // 巷内小告示
+face([V(-6.53,1.35,-0.4),V(-6.53,1.35,0.0),V(-6.53,1.85,0.0),V(-6.53,1.85,-0.4)],[190,60,50],{emis:0.4,nocull:1});
+
+/* ---- 左侧公寓 ---- */
+const AX0=-11,AX1=-8.2,AZ0=-11,AZ1=0.8,AH=6.2;
+box(AX0,0,AZ0, AX1,AH,AZ1, C.apt,{fc:{ny:C.aptBase}});
+box(AX0,AH,AZ0, AX1,AH+0.3,AZ1, [140,132,118],{nobottom:1});         // 女儿墙
+box(AX0,AH+0.3,AZ0, AX1,AH+0.55,AZ0+0.14, [140,132,118]);
+box(AX0,AH+0.3,AZ1-0.14, AX1,AH+0.55,AZ1, [140,132,118]);
+box(AX0,AH+0.3,AZ0, AX0+0.14,AH+0.55,AZ1, [140,132,118]);
+box(AX1-0.14,AH+0.3,AZ0, AX1,AH+0.55,AZ1, [140,132,118]);
+box(-10.6,AH+0.3,-9.5, -9.8,AH+0.8,-8.7, [150,152,158]);             // 屋顶空调
+cyl(-9.0,-3.0,AH+0.3,AH+1.1,0.45,[120,124,132],10);                  // 水箱
+const winLit=[];
+function windowQuad(pts,col){ const f=quad(pts[0],pts[1],pts[2],pts[3],col||[120,140,160],{win:1,nocull:1}); f.lit=rnd()<0.45; f.ph=R(0,6.28); winLit.push(f); return f; }
+for(let r=0;r<4;r++){ const y=1.25+r*1.2;
+  windowQuad([V(-10.5,y,0.81),V(-9.9,y,0.81),V(-9.9,y+0.8,0.81),V(-10.5,y+0.8,0.81)]);
+  windowQuad([V(-9.3,y,0.81),V(-8.7,y,0.81),V(-8.7,y+0.8,0.81),V(-9.3,y+0.8,0.81)]);
+  for(let c=0;c<3;c++){ const z=-9.6+c*2.6;
+    windowQuad([V(-8.19,y,z),V(-8.19,y,z+0.6),V(-8.19,y+0.8,z+0.6),V(-8.19,y+0.8,z)]); }
+}
+/* 阳台（前立面 2、3 层） */
+for(const y of[2.45,3.65]){
+  box(-10.7,y,0.8, -8.5,y+0.1,1.3, [130,124,112],{nobottom:1});
+  box(-10.7,y+0.1,1.24, -8.5,y+0.55,1.3, [118,122,130]);
+}
+/* 公寓入口 */
+face([V(-10.0,0,0.82),V(-9.3,0,0.82),V(-9.3,1.9,0.82),V(-10.0,1.9,0.82)],[72,76,86],{nocull:1});
+box(-10.2,2.0,0.8, -9.1,2.12,1.45, [96,100,110]);
+box(-9.05,0.9,0.82, -8.75,1.3,1.0, [62,92,142]);                     // 信箱
+box(-10.15,0,0.82, -9.15,0.12,1.2, C.curb,{nobottom:1});
+
+/* ---- 右侧小楼（街角小店，沿侧路） ---- */
+const RX0=8.6,RX1=11,RZ0=-11,RZ1=3.2,RH=4.6;
+box(RX0,0,RZ0, RX1,RH,RZ1, C.shop,{fc:{ny:[110,92,74],pz:[130,108,88]}});
+box(RX0,RH,RZ0, RX1,RH+0.28,RZ1, [102,98,94],{nobottom:1});
+box(RX0,RH+0.28,RZ0, RX1,RH+0.5,RZ0+0.14, [102,98,94]);
+box(RX0,RH+0.28,RZ1-0.14, RX1,RH+0.5,RZ1, [102,98,94]);
+box(RX0,RH+0.28,RZ0, RX0+0.14,RH+0.5,RZ1, [102,98,94]);
+box(RX1-0.14,RH+0.28,RZ0, RX1,RH+0.5,RZ1, [102,98,94]);
+box(9.5,RH+0.28,1.5, 10.3,RH+0.75,2.3, [150,152,158]);               // 屋顶空调
+box(9.0,RH+0.28,-10.6, 9.9,RH+0.95,-9.8, [128,104,86]);              // 屋顶楼梯间
+cyl(10.5,-6.5,RH+0.28,RH+0.72,0.15,[120,124,132],8);                 // 通风管
+face([V(8.59,0.5,-2.5),V(8.59,0.5,1.5),V(8.59,2.3,1.5),V(8.59,2.3,-2.5)],[255,226,170],{winShop:1,nocull:1}); // 橱窗
+for(let i=0;i<3;i++)face([V(8.58,0.5,-1.7+i*1.3),V(8.58,2.3,-1.66+i*1.3),V(8.58,2.3,-1.62+i*1.3),V(8.58,0.5,-1.62+i*1.3)],[110,84,66],{nocull:1,noOut:1});
+box(8.3,2.35,-2.7, 8.62,2.52,1.7, [152,62,52]);                      // 雨棚
+face([V(8.59,0,1.85),V(8.59,0,2.55),V(8.59,1.95,2.55),V(8.59,1.95,1.85)],[84,70,58],{nocull:1}); // 店门
+for(let c=0;c<3;c++){ const z=-8.6+c*2.7;
+  windowQuad([V(8.59,2.95,z),V(8.59,2.95,z+0.6),V(8.59,3.8,z+0.6),V(8.59,3.8,z)]); }
+/* +z 立面（朝前路） */
+windowQuad([V(9.0,1.3,3.21),V(9.6,1.3,3.21),V(9.6,2.1,3.21),V(9.0,2.1,3.21)]);
+windowQuad([V(9.0,2.95,3.21),V(9.6,2.95,3.21),V(9.6,3.8,3.21),V(9.0,3.8,3.21)]);
+windowQuad([V(10.1,2.95,3.21),V(10.7,2.95,3.21),V(10.7,3.8,3.21),V(10.1,3.8,3.21)]);
+face([V(9.9,1.2,3.21),V(10.6,1.2,3.21),V(10.6,2.0,3.21),V(9.9,2.0,3.21)],[220,180,80],{nocull:1}); // 海报
+box(8.34,2.6,2.45, 8.56,4.4,3.05, [60,64,72]);                       // 竖招牌
+face([V(8.33,2.7,2.55),V(8.33,2.7,2.95),V(8.33,4.3,2.95),V(8.33,4.3,2.55)],[120,230,205],{emis:0.9});
+/* 前路对岸独立小店（东南角） */
+box(8.6,0,8.6, 11,2.8,11, [126,116,102],{fc:{ny:[100,92,82]}});
+box(8.5,2.8,8.5, 11.1,3.02,11.1, [96,92,88],{nobottom:1});
+face([V(8.59,0.6,9.2),V(8.59,0.6,10.4),V(8.59,2.0,10.4),V(8.59,2.0,9.2)],[255,222,160],{winShop:1,nocull:1});
+box(9.6,3.02,9.6, 10.3,3.4,10.3, [150,152,158]);
+
+/* ---- 对岸绿化带 ---- */
+for(const seg of[[-10.5,-7.5],[-6.5,-3.5],[-2.5,0.5],[1.5,4.5],[5.5,7.5]])
+  box(seg[0],0,8.75, seg[1],0.55,9.15, C.hedge,{fc:{py:C.hedgeTop}});
+function tree(x,z,s){
+  cyl(x,z,0,1.1*s,0.1*s,C.trunk,7);
+  box(x-0.55*s,1.0*s,z-0.55*s, x+0.55*s,1.7*s,z+0.55*s, C.leaf,{fc:{py:[82,132,82]}});
+  box(x-0.35*s,1.7*s,z-0.35*s, x+0.35*s,2.15*s,z+0.35*s, [70,118,70],{fc:{py:[88,140,88]}});
+}
+tree(-6.9,9.9,1.0); tree(2.9,10.2,0.8); tree(-1.2,10.4,0.7);
+/* 垃圾收集点 + 电箱 */
+box(-9.8,0,9.6, -9.2,0.75,10.2, [70,112,86]); box(-9.1,0,9.6, -8.5,0.75,10.2, [112,116,124]);
+box(-9.6,0.75,9.7, -8.7,0.85,10.1, [60,64,72]);
+box(5.9,0,9.4, 6.7,0.9,10.0, [122,126,132]);
+face([V(5.95,0.3,9.39),V(6.65,0.3,9.39),V(6.65,0.7,9.39),V(5.95,0.7,9.39)],[230,200,70],{nocull:1,noOut:1});
+
+/* =====================================================================
+   环境（时间 × 天气）
+   ===================================================================== */
+const TIMES={
+  morning:{skyTop:[146,186,222],skyBot:[238,244,248],amb:[0.68,0.69,0.72],sun:[0.60,0.56,0.48],
+           sunDir:norm([0.55,0.75,0.35]),dark:0.10,star:0},
+  dusk:{skyTop:[46,30,66],skyBot:[252,148,88],amb:[0.46,0.42,0.48],sun:[0.74,0.44,0.30],
+        sunDir:norm([-0.75,0.30,0.45]),dark:0.62,star:0.25},
+  night:{skyTop:[9,13,32],skyBot:[27,35,64],amb:[0.36,0.39,0.52],sun:[0.26,0.30,0.46],
+         sunDir:norm([0.35,0.85,-0.45]),dark:1,star:1}
+};
+const WEATHERS={
+  sun:{rain:0,snow:0,wind:0.12,wet:0},
+  rain:{rain:1,snow:0,wind:0.3,wet:1},
+  snow:{rain:0,snow:1,wind:0.25,wet:0.4},
+  wind:{rain:0.22,snow:0,wind:1,wet:0.55}
+};
+let curT="night",curW="rain";
+const env={};
+function envFrom(t,w){
+  const T=TIMES[t],Wd=WEATHERS[w];
+  return{skyTop:T.skyTop.slice(),skyBot:T.skyBot.slice(),amb:T.amb.slice(),sun:T.sun.slice(),
+         sunDir:T.sunDir.slice(),dark:T.dark,star:T.star,
+         rain:Wd.rain,snow:Wd.snow,wind:Wd.wind,wet:Wd.wet};
+}
+Object.assign(env,envFrom(curT,curW));
+function stepEnv(dt){
+  const tgt=envFrom(curT,curW), k=1-Math.exp(-dt*2.2);
+  for(const key of["skyTop","skyBot","amb","sun","sunDir"])env[key]=lerp3(env[key],tgt[key],k);
+  for(const key of["dark","star","rain","snow","wind","wet"])env[key]=lerp(env[key],tgt[key],k);
+}
+
+/* =====================================================================
+   动态元素状态
+   ===================================================================== */
+/* 自动门 */
+const door={open:0,phase:"closed",t:R(4,9)};
+function stepDoor(dt,t){
+  door.t-=dt;
+  if(door.t<=0){
+    if(door.phase==="closed"){door.phase="opening";door.t=1.1;}
+    else if(door.phase==="opening"){door.phase="open";door.t=R(2,3.5);}
+    else if(door.phase==="open"){door.phase="closing";door.t=1.0;}
+    else{door.phase="closed";door.t=R(6,14);}
+  }
+  const tgtA=door.phase==="opening"||door.phase==="open"?1.22:0;
+  const sp=door.phase==="closing"?2.2:1.6;
+  door.open+=clamp(tgtA-door.open,-sp*dt,sp*dt);
+}
+/* 招牌闪烁 */
+const flick={next:R(3,7),until:-1,seg:0};
+function flickVal(t){
+  if(t>flick.next){flick.until=t+R(0.25,0.55);flick.next=t+R(3,8);flick.seg=Math.floor(R(0,3));}
+  if(t<flick.until){const seg=flick.seg;
+    return seg===0?(Math.sin(t*70)>0.1?1:0.25): seg===1?(0.55+0.45*Math.sin(t*53)): (Math.sin(t*90)>-0.2?1:0.4);}
+  return 1;
+}
+/* 交通灯周期 */
+function trafficPhase(t){const m=t%13;return m<6.5?2:(m<8?1:0);} // 2绿 1黄 0红
+/* 雨 / 雪 / 风 */
+const drops=[],flakes=[],gusts=[],drips=[],ripples=[],slides=[];
+function initParticles(){
+  for(let i=0;i<300;i++)drops.push({x:R(-13,13),y:R(0,13),z:R(-13,13),sp:R(8.5,11)});
+  for(let i=0;i<200;i++)flakes.push({x:R(-13,13),y:R(0,13),z:R(-13,13),sp:R(0.7,1.4),ph:R(0,6.28)});
+  for(let i=0;i<50;i++)gusts.push({x:R(-13,13),y:R(0.2,5),z:R(-13,13),sp:R(7,12)});
+  for(let i=0;i<36;i++)drips.push({x:0,y:-1,z:0,vy:0,wait:R(0,2)});
+  for(let i=0;i<26;i++)slides.push({x:R(-6.2,2.2),y:R(0.3,2.8),sp:R(0.25,0.7),east:false});
+  for(let i=0;i<8;i++)slides.push({x:2.44,y:R(0.3,2.8),sp:R(0.25,0.7),east:true});
+}
+initParticles();
+let rippleTimer=0;
+function spawnRipple(x,z,max){ripples.push({x,z,t0:perfNow,max});if(ripples.length>40)ripples.shift();}
+function perfNow(){return performance.now()/1000;}
+function stepParticles(dt,t){
+  const windX=env.wind*(2.5+1.8*Math.sin(t*0.7)+0.9*Math.sin(t*2.3));
+  if(env.rain>0.03){
+    for(const d of drops){
+      d.y-=d.sp*dt; d.x+=windX*dt*0.6;
+      if(d.y<0){
+        if(env.rain>0.3&&rnd()<0.12)spawnRipple(d.x,d.z,R(0.25,0.5));
+        d.y=R(10,13);d.x=R(-13,13);d.z=R(-13,13);
+      }
+    }
+  }
+  if(env.snow>0.03){
+    for(const f of flakes){
+      f.y-=f.sp*dt; f.x+=(windX*0.5+Math.sin(t*1.3+f.ph)*0.5)*dt;
+      if(f.y<0){f.y=R(10,13);f.x=R(-13,13);f.z=R(-13,13);}
+    }
+  }
+  if(env.wind>0.3){
+    for(const g of gusts){
+      g.x+=g.sp*env.wind*dt;
+      if(g.x>13){g.x=-13;g.y=R(0.2,5);g.z=R(-13,13);}
+    }
+  }
+  /* 屋檐滴水 */
+  if(env.rain>0.15){
+    for(const d of drips){
+      if(d.wait>0){d.wait-=dt;continue;}
+      if(d.y<0){ // 重新选檐口点
+        if(rnd()<0.5){d.x=R(-6.9,2.9);d.z=2.02;d.y=SH+0.3;}
+        else{d.x=2.92;d.z=R(-7.8,2.0);d.y=SH+0.3;}
+        d.vy=0;d.wait=R(0.05,0.5)/Math.max(0.2,env.rain);
+      }else{
+        d.vy+=9.8*dt;d.y-=d.vy*dt;
+        if(d.y<=0.05){spawnRipple(d.x,d.z,R(0.2,0.4));d.y=-1;}
+      }
+    }
+  } else for(const d of drips)d.y=-1;
+  /* 水坑涟漪 */
+  rippleTimer-=dt;
+  if(rippleTimer<=0&&env.rain>0.25){
+    rippleTimer=R(0.12,0.4);
+    const p=PUDDLES[Math.floor(R(0,PUDDLES.length))];
+    spawnRipple(p[0]+R(-p[2],p[2])*0.7,p[1]+R(-p[3],p[3])*0.7,R(0.15,0.35));
+  }
+  for(let i=ripples.length-1;i>=0;i--)if(perfNow()-ripples[i].t0>0.9)ripples.splice(i,1);
+  /* 玻璃雨痕 */
+  if(env.rain>0.05){
+    for(const s of slides){
+      s.y-=s.sp*dt*(0.6+env.rain);
+      s.x+=Math.sin(t*3+s.y*4)*0.02*dt;
+      if(s.y<0.2){s.y=R(2.4,2.8);s.x=s.east?R(-3.4,1.3):R(-6.2,2.2);}
+    }
+  }
+}
+
+/* =====================================================================
+   渲染
+   ===================================================================== */
+const stars=[];for(let i=0;i<90;i++)stars.push([rnd(),rnd()*0.7,R(0.6,1.6),R(0,6.28)]);
+const MOON=[-40,32,-52];
+function css(c,a){return"rgba("+(c[0]|0)+","+(c[1]|0)+","+(c[2]|0)+","+(a===undefined?1:a)+")";}
+function mixc(a,b,k){return[lerp(a[0],b[0],k),lerp(a[1],b[1],k),lerp(a[2],b[2],k)];}
+
+let NOGLASS=false,DEBUG=false,ONLYINDOOR=false,HIDE_GROUND=false,HIDE_INDFLOOR=false;
+window.__hg=v=>{HIDE_GROUND=v;};
+window.__hf=v=>{HIDE_INDFLOOR=v;};
+window.__onlyIndoor=v=>{ONLYINDOOR=v;};
+window.__debug=v=>{DEBUG=v;};
+function faceColor(f,t){
+  const o=f.o;
+  if(DEBUG){
+    if(o.indoor&&!o.emis)return[255,0,255];
+    if(o.glass||o.door)return[0,255,255];
+    if(o.ground)return[0,255,0];
+  }
+  if(o.emis!==undefined){
+    let k=o.emis;
+    if(o.flick)k*=flickVal(t);
+    k*=1+0.03*Math.sin(t*2.1);
+    return[f.c[0]*k,f.c[1]*k,f.c[2]*k];
+  }
+  if(o.win){
+    if(env.dark>0.35){const k=f.lit?0.82+0.18*Math.sin(t*0.6+f.ph):0;
+      return f.lit?[255*k,208*k,138*k]:[64,78,100];}
+    return[104,120,140];
+  }
+  if(o.winShop)return env.dark>0.3?[255,224,168]:[150,150,150];
+  if(o.lamp)return env.dark>0.3?[255,228,164]:[130,134,140];
+  if(o.puddle){
+    let c=[36,42,56].slice();
+    c=mixc(c,[80,95,130],env.wet*0.30*(1-env.dark*0.4));
+    c=mixc(c,[150,115,70],env.wet*env.dark*0.20);
+    c=mixc(c,[225,232,240],env.snow*0.5);
+    const sh=0.92+0.08*Math.sin(t*1.7+(f.ph||0));
+    return[c[0]*sh,c[1]*sh,c[2]*sh];
+  }
+  let c;
+  if(o.decal||o.mark)c=f.c.slice();
+  else{
+    const n=f._n||(f._n=norm(cross(sub(f.v[1],f.v[0]),sub(f.v[2],f.v[0]))));
+    const nd=Math.max(0,dot(n,env.sunDir));
+    const band=nd<0.30?0.52:(nd<0.62?0.78:1.0);
+    c=[f.c[0]*(env.amb[0]+env.sun[0]*band*nd),
+       f.c[1]*(env.amb[1]+env.sun[1]*band*nd),
+       f.c[2]*(env.amb[2]+env.sun[2]*band*nd)];
+  }
+  if(o.indoor){ // 店内恒暖光，不受天气/昼夜影响
+    const k=1.02+0.025*Math.sin(t*6.3+(f.ph||0));
+    return[clamp(f.c[0]*1.10*k,0,255),clamp(f.c[1]*1.06*k,0,255),clamp(f.c[2]*0.95*k,0,255)];
+  }
+  if(o.road){ // 湿沥青更暗 + 反光
+    c=mixc(c,[30,34,46],env.wet*0.5);
+    c=mixc(c,[90,100,130],env.wet*env.dark*0.18);
+  }
+  if(env.snow>0.05&&o.emis===undefined)c=mixc(c,[228,234,242],env.snow*0.32);
+  return[clamp(c[0],0,255),clamp(c[1],0,255),clamp(c[2],0,255)];
+}
+
+function collect(list,B){
+  const out=[];
+  for(const f of list){
+    if(ONLYINDOOR&&!f.o.indoor&&!f.o.ground)continue;
+    if(HIDE_GROUND&&f.o.ground)continue;
+    if(HIDE_INDFLOOR&&f.o.ifloor)continue;
+    const pts=[];let zs=0,ok=true;
+    for(const v of f.v){const p=project(v,B);if(!p){ok=false;break;}pts.push(p);zs+=p[2];}
+    if(!ok)continue;
+    const cen=[0,0,0];for(const v of f.v){cen[0]+=v[0]/f.v.length;cen[1]+=v[1]/f.v.length;cen[2]+=v[2]/f.v.length;}
+    if(!f.o.nocull){
+      const n=f._n||(f._n=norm(cross(sub(f.v[1],f.v[0]),sub(f.v[2],f.v[0]))));
+      if(dot(n,sub(B.cp,cen))<0)continue;
+    }
+    const zc0=f.o.ground?1e6:f.o.floor?5e5:f.o.ifloor?4e5:f.o.mark?3e5:f.o.puddle?2.5e5:zs/f.v.length;
+    out.push({f,pts,z:zc0});
+  }
+  out.sort((a,b)=>b.z-a.z);
+  return out;
+}
+function drawItem(it,t,lw){
+  const f=it.f,pts=it.pts;
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0],pts[0][1]);
+  for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);
+  ctx.closePath();
+  const col=faceColor(f,t);
+  let alpha=f.o.alpha!==undefined?f.o.alpha:1;
+  if(f.o.glass)alpha=NOGLASS?0.02:0.16+0.05*env.dark;
+  if(f.o.door)alpha=0.24;
+  ctx.fillStyle=css(col,alpha);
+  ctx.fill();
+  if(f.o.noOut||(alpha<0.5&&!f.o.door))return;
+  let area=0;
+  for(let i=0;i<pts.length;i++){const a=pts[i],b=pts[(i+1)%pts.length];area+=a[0]*b[1]-b[0]*a[1];}
+  area=Math.abs(area)/2;
+  if(area<9)return;
+  ctx.strokeStyle="rgba(16,18,30,"+(0.5+0.15*env.dark)+")";
+  ctx.lineWidth=lw;
+  ctx.stroke();
+}
+
+/* 光晕（屏幕空间加色） */
+const GLOWS=[
+  {p:[-2.0,3.3,1.7],c:[210,255,225],r:1.6,k:0.95,out:1},
+  {p:[2.85,2.6,1.95],c:[255,225,170],r:0.9,k:0.8,out:1},
+  {p:[3.6,1.1,-0.2],c:[255,150,120],r:0.8,k:0.7,out:1},
+  {p:[3.6,1.1,0.8],c:[140,190,255],r:0.8,k:0.7,out:1},
+  {p:[-7.3,2.2,1.3],c:[255,90,60],r:0.55,k:0.8,out:1},
+  {p:[8.3,3.5,2.75],c:[130,235,210],r:0.7,k:0.7,out:1},
+  {p:[-4.4,3.4,-4.8],c:[255,238,195],r:1.5,k:0.55},
+  {p:[-1.6,3.4,-1.2],c:[255,238,195],r:1.5,k:0.55},
+  {p:[1.0,3.4,0.0],c:[255,238,195],r:1.3,k:0.5},
+  {p:[-4.0,1.2,-7.0],c:[200,230,255],r:1.6,k:0.5},
+  {p:[1.25,1.1,-0.8],c:[255,185,95],r:0.7,k:0.55},
+];
+function drawGlows(B,t){
+  ctx.save();ctx.globalCompositeOperation="lighter";
+  const s=fscale();
+  for(const g of GLOWS){
+    const p=project(g.p,B);if(!p)continue;
+    let k=g.out?(0.2+0.8*env.dark)*(0.7+0.3*env.wet):(0.5+0.5*env.dark);
+    k*=g.k*(0.9+0.1*Math.sin(t*2.3+g.p[0]));
+    if(k<0.03)continue;
+    const r=g.r*s/p[2];
+    const gr=ctx.createRadialGradient(p[0],p[1],0,p[0],p[1],r);
+    gr.addColorStop(0,css(g.c,0.32*k));gr.addColorStop(1,css(g.c,0));
+    ctx.fillStyle=gr;ctx.beginPath();ctx.arc(p[0],p[1],r,0,6.283);ctx.fill();
+  }
+  ctx.restore();
+}
+/* 路灯光锥 + 地面光池 */
+function drawLampCones(B,t){
+  if(env.dark<0.3)return;
+  const a=0.20*env.dark*(0.6+0.4*env.wet);
+  ctx.save();ctx.globalCompositeOperation="lighter";
+  for(const h of[LAMP1,LAMP2,LAMP3]){
+    const top=project(h,B);if(!top)continue;
+    const g1=project([h[0]-1.5,0.02,h[1]+0.7],B),g2=project([h[0]+1.5,0.02,h[1]-0.7],B);
+    if(!g1||!g2)continue;
+    const gr=ctx.createLinearGradient(top[0],top[1],(g1[0]+g2[0])/2,(g1[1]+g2[1])/2);
+    gr.addColorStop(0,"rgba(255,225,160,"+a+")");gr.addColorStop(1,"rgba(255,225,160,0)");
+    ctx.fillStyle=gr;
+    ctx.beginPath();ctx.moveTo(top[0],top[1]);ctx.lineTo(g1[0],g1[1]);ctx.lineTo(g2[0],g2[1]);ctx.closePath();ctx.fill();
+    const base=project([h[0],0.02,h[1]],B);
+    if(base){
+      const r=1.4*fscale()/base[2];
+      const rg=ctx.createRadialGradient(base[0],base[1],0,base[0],base[1],r);
+      rg.addColorStop(0,"rgba(255,220,150,"+(0.16*env.dark*(0.5+0.5*env.wet))+")");rg.addColorStop(1,"rgba(255,220,150,0)");
+      ctx.fillStyle=rg;ctx.save();ctx.translate(base[0],base[1]);ctx.scale(1,0.45);ctx.beginPath();ctx.arc(0,0,r,0,6.283);ctx.fill();ctx.restore();
+    }
+  }
+  ctx.restore();
+}
+/* 湿地面灯光倒影（竖向拉长的光斑） */
+const REFLS=[
+  {p:[-2.0,0.03,2.0],c:[190,240,205],r:1.6,k:1.0},
+  {p:[3.3,0.03,-0.2],c:[255,160,130],r:0.8,k:0.7},
+  {p:[3.3,0.03,0.8],c:[150,195,255],r:0.8,k:0.7},
+  {p:[2.9,0.03,2.3],c:[255,220,150],r:1.0,k:0.8},
+  {p:[-7.3,0.03,1.3],c:[255,100,70],r:0.5,k:0.7},
+  {p:[8.4,0.03,-0.5],c:[255,220,160],r:1.0,k:0.7},
+];
+function drawReflections(B,t){
+  if(env.wet<0.05)return;
+  const s=fscale();
+  ctx.save();ctx.globalCompositeOperation="lighter";
+  for(const r of REFLS){
+    const k=env.wet*env.dark*r.k*(0.85+0.15*Math.sin(t*1.9+r.p[0]));
+    if(k<0.04)continue;
+    const p=project(r.p,B);if(!p)continue;
+    const rad=r.r*s/p[2];
+    ctx.save();ctx.translate(p[0],p[1]);ctx.scale(1,2.1);
+    const gr=ctx.createRadialGradient(0,0,0,0,0,rad);
+    gr.addColorStop(0,css(r.c,0.20*k));gr.addColorStop(1,css(r.c,0));
+    ctx.fillStyle=gr;ctx.beginPath();ctx.arc(0,0,rad,0,6.283);ctx.fill();ctx.restore();
+  }
+  ctx.restore();
+}
+/* 开门时的店内光溢出 */
+function drawDoorSpill(B,t){
+  if(door.open<0.15||env.dark<0.2)return;
+  const p=project([-0.2,0.05,2.0],B);if(!p)return;
+  const s=fscale();
+  const r=1.1*s/p[2];
+  ctx.save();ctx.globalCompositeOperation="lighter";
+  ctx.translate(p[0],p[1]);ctx.scale(1,0.5);
+  const gr=ctx.createRadialGradient(0,0,0,0,0,r);
+  const k=0.30*door.open*(0.4+0.6*env.dark);
+  gr.addColorStop(0,"rgba(255,235,190,"+k+")");gr.addColorStop(1,"rgba(255,235,190,0)");
+  ctx.fillStyle=gr;ctx.beginPath();ctx.arc(0,0,r,0,6.283);ctx.fill();ctx.restore();
+}
+
+function buildDynamic(t){
+  DYN.length=0;
+  /* 自动门（两扇，内开） */
+  const a=door.open*1.05;
+  const hw=1.2;
+  const lz=1.42;
+  { // 左扇：铰链 x=-1.4，闭合朝 +x
+    const dx=Math.cos(a)*hw, dz=-Math.sin(a)*hw;
+    qdyn(V(-1.4,0.06,lz),V(-1.4+dx,0.06,lz+dz),V(-1.4+dx,2.78,lz+dz),V(-1.4,2.78,lz),[150,180,200],{door:1,nocull:1});
+  }
+  { // 右扇：铰链 x=1.0，闭合朝 -x
+    const dx=-Math.cos(a)*hw, dz=-Math.sin(a)*hw;
+    qdyn(V(1.0,0.06,lz),V(1.0+dx,0.06,lz+dz),V(1.0+dx,2.78,lz+dz),V(1.0,2.78,lz),[150,180,200],{door:1,nocull:1});
+  }
+  /* 暖帘（风吹摆动） */
+  {
+    const sw=env.wind*0.22*Math.sin(t*2.2)+env.wind*0.12;
+    qdyn(V(-8.0,2.35,1.24),V(-6.7,2.35,1.24),V(-6.7+sw*0.4,2.95,1.24+sw),V(-8.0+sw*0.4,2.95,1.24+sw),[44,64,112],{nocull:1});
+  }
+  /* 电线（风摆） */
+  for(const w of WIRES){
+    const pts=[];
+    for(let i=0;i<=w.n;i++){
+      const u=i/w.n;
+      const p=lerp3(w.a,w.b,u);
+      p[1]-=w.sag*Math.sin(Math.PI*u);
+      p[2]+=w.off[2]+env.wind*0.1*Math.sin(t*1.6+u*5+w.a[0]);
+      p[1]+=env.wind*0.06*Math.sin(t*2.1+u*7);
+      pts.push(p);
+    }
+    for(let i=0;i<pts.length-1;i++)DYN.push({line:1,v:[pts[i],pts[i+1]],c:[24,26,34],w:1.1});
+  }
+  /* 自行车线条已在初始化时加入 DYN —— 每帧重建会丢失，改为持久数组 */
+  for(const l of BICYCLE_LINES)DYN.push(l);
+  /* 护栏线条 */
+  for(const l of RAIL_LINES)DYN.push(l);
+  /* 交通灯 */
+  const ph=trafficPhase(t);
+  const cols=[[255,70,50],[255,190,60],[80,220,110]];
+  const dims=[[90,34,30],[90,74,30],[34,80,48]];
+  for(let i=0;i<3;i++){ // 面片顺序：红/黄/绿；ph：2绿 1黄 0红
+    const on=(i===ph);
+    TLAMPS[i].c=on?cols[i]:dims[i];
+    TLAMPS[i].o.emis=on?1:0.25;
+  }
+  /* 招牌闪烁引用 */
+  signGreen.o.emis=1; signOrange.o.emis=1;
+  for(const l of signLetters)l.o.emis=0.9;
+}
+const BICYCLE_LINES=[];const RAIL_LINES=[];
+{ // 收集自行车/护栏静态线条（从 DYN 初始内容迁移）
+  const tmp=DYN.slice();DYN.length=0;
+  for(const l of tmp){
+    if(l.c&&l.c[0]>150&&l.c[1]<80)BICYCLE_LINES.push(l); else RAIL_LINES.push(l);
+  }
+}
+
+function drawLines(B,lwScale){lwScale=lwScale||1;
+  const s=fscale();
+  ctx.lineCap="round";
+  for(const l of DYN){
+    const p1=project(l.v[0],B),p2=project(l.v[1],B);
+    if(!p1||!p2)continue;
+    ctx.strokeStyle=css(l.c,0.85);
+    ctx.lineWidth=Math.max(0.7,l.w*(H/720)*(26/Math.max(8,p1[2]))*1.4*lwScale);
+    ctx.beginPath();ctx.moveTo(p1[0],p1[1]);ctx.lineTo(p2[0],p2[1]);ctx.stroke();
+  }
+}
+function drawRipples(B,t){
+  ctx.strokeStyle="rgba(190,210,235,0.5)";
+  for(const r of ripples){
+    const age=(t-r.t0)/0.9;if(age>1)continue;
+    const rad=r.max*(0.25+0.75*age),al=(1-age)*0.45*env.rain;
+    if(al<0.02)continue;
+    ctx.strokeStyle="rgba(190,210,235,"+al+")";
+    ctx.lineWidth=1;
+    ctx.beginPath();
+    for(let i=0;i<=14;i++){
+      const a=i/14*Math.PI*2;
+      const p=project([r.x+rad*Math.cos(a),0.05,r.z+rad*Math.sin(a)],B);
+      if(!p)continue;
+      if(i===0)ctx.moveTo(p[0],p[1]);else ctx.lineTo(p[0],p[1]);
+    }
+    ctx.stroke();
+  }
+}
+function drawPrecip(B,t){
+  const s=fscale();
+  if(env.rain>0.03){
+    const windX=env.wind*(2.5+1.8*Math.sin(t*0.7));
+    ctx.strokeStyle="rgba(175,195,225,"+(0.34*Math.min(1,env.rain+0.2))+")";
+    ctx.lineWidth=1;
+    ctx.beginPath();
+    const n=Math.floor(drops.length*Math.min(1,env.rain+0.15));
+    for(let i=0;i<n;i++){
+      const d=drops[i];
+      const p1=project([d.x,d.y,d.z],B);if(!p1)continue;
+      const p2=project([d.x-windX*0.045,d.y+d.sp*0.045,d.z],B);if(!p2)continue;
+      ctx.moveTo(p1[0],p1[1]);ctx.lineTo(p2[0],p2[1]);
+    }
+    ctx.stroke();
+  }
+  if(env.snow>0.03){
+    ctx.fillStyle="rgba(245,248,252,"+(0.85*Math.min(1,env.snow+0.1))+")";
+    const n=Math.floor(flakes.length*Math.min(1,env.snow+0.1));
+    for(let i=0;i<n;i++){
+      const f=flakes[i];
+      const p=project([f.x,f.y,f.z],B);if(!p)continue;
+      const r=Math.max(0.8,0.035*s/p[2]*2.2);
+      ctx.beginPath();ctx.arc(p[0],p[1],r,0,6.283);ctx.fill();
+    }
+  }
+  if(env.wind>0.35){
+    ctx.strokeStyle="rgba(200,215,235,"+(0.16*env.wind)+")";
+    ctx.lineWidth=1.2;
+    ctx.beginPath();
+    for(const g of gusts){
+      const p1=project([g.x,g.y,g.z],B);if(!p1)continue;
+      const p2=project([g.x-g.sp*0.09,g.y+0.06,g.z],B);if(!p2)continue;
+      ctx.moveTo(p1[0],p1[1]);ctx.lineTo(p2[0],p2[1]);
+    }
+    ctx.stroke();
+  }
+  /* 屋檐滴水 */
+  if(env.rain>0.15){
+    ctx.strokeStyle="rgba(185,205,235,0.6)";ctx.lineWidth=1.2;
+    ctx.beginPath();
+    for(const d of drips){
+      if(d.y<0)continue;
+      const p1=project([d.x,d.y,d.z],B);if(!p1)continue;
+      const p2=project([d.x,d.y+0.14+d.vy*0.02,d.z],B);if(!p2)continue;
+      ctx.moveTo(p1[0],p1[1]);ctx.lineTo(p2[0],p2[1]);
+    }
+    ctx.stroke();
+  }
+  /* 玻璃雨痕 */
+  if(env.rain>0.05){
+    ctx.strokeStyle="rgba(210,228,245,"+(0.4*Math.min(1,env.rain))+")";
+    ctx.lineWidth=1;
+    ctx.beginPath();
+    for(const sl of slides){
+      const p1=sl.east?project([2.44,sl.y,sl.x],B):project([sl.x,sl.y,1.44],B);
+      if(!p1)continue;
+      const p2=sl.east?project([2.44,sl.y+0.12,sl.x],B):project([sl.x,sl.y+0.12,1.44],B);
+      if(!p2)continue;
+      ctx.moveTo(p1[0],p1[1]);ctx.lineTo(p2[0],p2[1]);
+    }
+    ctx.stroke();
+  }
+}
+
+let lastT=performance.now()/1000;
+function frame(){
+  const now=performance.now()/1000;
+  let dt=Math.min(0.05,now-lastT);lastT=now;
+  const t=now;
+  stepEnv(dt);stepDoor(dt,t);stepParticles(dt,t);
+  const B=camBasis();
+  /* 天空 */
+  const sg=ctx.createLinearGradient(0,0,0,H);
+  sg.addColorStop(0,css(env.skyTop));sg.addColorStop(1,css(env.skyBot));
+  ctx.fillStyle=sg;ctx.fillRect(0,0,W,H);
+  /* 星 */
+  if(env.star>0.04){
+    for(const st of stars){
+      const a=env.star*(0.35+0.5*(0.5+0.5*Math.sin(t*1.4+st[3])));
+      ctx.fillStyle="rgba(225,232,248,"+a+")";
+      ctx.fillRect(st[0]*W,st[1]*H,st[2],st[2]);
+    }
+    const mp=project(MOON,B);
+    if(mp){
+      const s=fscale();
+      const r=2.4*s/mp[2];
+      ctx.save();ctx.globalCompositeOperation="lighter";
+      const gr=ctx.createRadialGradient(mp[0],mp[1],0,mp[0],mp[1],r*3);
+      gr.addColorStop(0,"rgba(220,228,248,"+(0.5*env.star)+")");gr.addColorStop(1,"rgba(220,228,248,0)");
+      ctx.fillStyle=gr;ctx.beginPath();ctx.arc(mp[0],mp[1],r*3,0,6.283);ctx.fill();
+      ctx.fillStyle="rgba(238,242,250,"+(0.9*env.star)+")";
+      ctx.beginPath();ctx.arc(mp[0],mp[1],r,0,6.283);ctx.fill();
+      ctx.restore();
+    }
+  }
+  /* 场景 */
+  buildDynamic(t);
+  const all=F.concat(DYN.filter(d=>!d.line));
+  const items=collect(all,B);
+  const lw=clamp(1.15*Math.pow(26/cam.dist,0.6),0.6,2.0);
+  for(const it of items)drawItem(it,t,lw);
+  drawLines(B);
+  drawGlows(B,t);
+  drawLampCones(B,t);
+  drawReflections(B,t);
+  drawDoorSpill(B,t);
+  drawRipples(B,t);
+  drawPrecip(B,t);
+  /* 暗角 */
+  const vg=ctx.createRadialGradient(W/2,H*0.42,Math.min(W,H)*0.36,W/2,H*0.5,Math.max(W,H)*0.75);
+  vg.addColorStop(0,"rgba(8,10,20,0)");vg.addColorStop(1,"rgba(8,10,20,0.30)");
+  ctx.fillStyle=vg;ctx.fillRect(0,0,W,H);
+  /* 闲置缓旋 */
+  if(now-lastInteract>12)cam.az+=dt*0.03;
+  requestAnimationFrame(frame);
+}
+
+/* =====================================================================
+   交互
+   ===================================================================== */
+let lastInteract=performance.now()/1000;
+const ptrs=new Map();
+let pinch0=0,dist0=0;
+cv.addEventListener("pointerdown",e=>{
+  ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+  cv.setPointerCapture(e.pointerId);
+  cv.classList.add("drag");
+  lastInteract=performance.now()/1000;
+  if(ptrs.size===2){
+    const a=[...ptrs.values()];
+    pinch0=Math.hypot(a[0][0]-a[1][0],a[0][1]-a[1][1]);dist0=cam.dist;
+  }
+});
+cv.addEventListener("pointermove",e=>{
+  if(!ptrs.has(e.pointerId))return;
+  const prev=ptrs.get(e.pointerId);
+  ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+  lastInteract=performance.now()/1000;
+  if(ptrs.size===1){
+    cam.az-=(e.clientX-prev[0])*0.0052;
+    cam.el=clamp(cam.el+(e.clientY-prev[1])*0.0042,0.10,1.28);
+  }else if(ptrs.size===2){
+    const a=[...ptrs.values()];
+    const d=Math.hypot(a[0][0]-a[1][0],a[0][1]-a[1][1]);
+    if(pinch0>0)cam.dist=clamp(dist0*pinch0/Math.max(40,d),15,52);
+  }
+});
+const up=e=>{ptrs.delete(e.pointerId);if(ptrs.size<2)pinch0=0;cv.classList.remove("drag");lastInteract=performance.now()/1000;};
+cv.addEventListener("pointerup",up);cv.addEventListener("pointercancel",up);
+cv.addEventListener("wheel",e=>{
+  e.preventDefault();
+  cam.dist=clamp(cam.dist*Math.exp(e.deltaY*0.0011),15,52);
+  lastInteract=performance.now()/1000;
+},{passive:false});
+cv.addEventListener("dblclick",()=>{cam.az=camHome.az;cam.el=camHome.el;cam.dist=camHome.dist;});
+
+/* UI */
+function setWeather(w){curW=w;for(const b of document.querySelectorAll("#wrow button"))b.classList.toggle("on",b.dataset.w===w);}
+function setTime(t){curT=t;for(const b of document.querySelectorAll("#trow button"))b.classList.toggle("on",b.dataset.t===t);}
+for(const b of document.querySelectorAll("#wrow button"))b.addEventListener("click",()=>setWeather(b.dataset.w));
+for(const b of document.querySelectorAll("#trow button"))b.addEventListener("click",()=>setTime(b.dataset.t));
+document.getElementById("fold").addEventListener("click",()=>document.getElementById("rows").classList.toggle("closed"));
+window.addEventListener("keydown",e=>{
+  const k=e.key.toLowerCase();
+  if(k==="1")setWeather("sun");if(k==="2")setWeather("rain");
+  if(k==="3")setWeather("snow");if(k==="4")setWeather("wind");
+  if(k==="z")setTime("morning");if(k==="x")setTime("dusk");if(k==="c")setTime("night");
+});
+window.__setScene=(w,t)=>{setWeather(w);setTime(t);};
+window.__cam=(az,el,dist,tx,ty,tz)=>{cam.az=az;cam.el=el;cam.dist=dist;if(tx!==undefined)cam.target=[tx,ty,tz];lastInteract=1e12;};
+window.__noglass=v=>{NOGLASS=v;};
+window.__probe=(x,y,z)=>{const B=camBasis();const p=project([x,y,z],B);return p?[p[0]|0,p[1]|0,p[2].toFixed(1)]:null;};
+window.__counts=()=>({F:F.length,ind:F.filter(f=>f.o.indoor).length,dyn:DYN.length});
+function pointInPoly(x,y,pts){
+  let inside=false;
+  for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+    const xi=pts[i][0],yi=pts[i][1],xj=pts[j][0],yj=pts[j][1];
+    if((yi>y)!==(yj>y)&&x<((xj-xi)*(y-yi))/(yj-yi)+xi)inside=!inside;
+  }
+  return inside;
+}
+window.__frontmost=(sx,sy)=>{
+  const B=camBasis();
+  const items=collect(F.concat(DYN.filter(d=>!d.line)),B);
+  const stack=[];
+  for(let i=items.length-1;i>=0&&stack.length<5;i--){
+    const it=items[i];
+    if(pointInPoly(sx,sy,it.pts)){
+      stack.push({z:+it.z.toFixed(1),col:faceColor(it.f,performance.now()/1000).map(v=>v|0),flags:Object.keys(it.f.o).join(','),v0:it.f.v[0].map(v=>+v.toFixed(2))});
+    }
+  }
+  return stack;
+};
+
+frame();
+</script>
+</body>
+</html>

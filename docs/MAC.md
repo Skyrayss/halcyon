@@ -65,8 +65,9 @@ The engine uses the shared PolyStrata architecture code, expert cache, CPU exper
 speculative decoding. It speaks the existing server protocol; OpenAI and Anthropic APIs and the web app remain
 in `serve/server.py`. `--parallel`, `--conversation-cache-mib` and `--vram-reserve-mib` can be written by setup.
 `--vision yes` builds the picture reader, PolyStrata's own vision tower with Metal kernels (no llama.cpp in it),
-and uses the family's projector. It reads Qwen3.6's, Gemma 4's and MiniCPM-V 4.7's pictures on the GPU
-([Local validation](#local-validation) has what was measured). GLM uses native KDA,
+and uses the family's projector. It reads Qwen3.6's, Qwen4's (`qwen4`, `qwen4-gsq`, `qwen4-gsq-swift`), Gemma 4's and
+MiniCPM-V 4.7's pictures on the GPU ([Local validation](#local-validation) and [docs/models/qwen4.md](models/qwen4.md)
+have what was measured). GLM uses native KDA,
 hyper-connections and sparse latent attention. DeepSeek uses native compression, indexer and attention kernels.
 
 The native implementation is in `engine/metal/src/poly/`. It covers floating-point projections, quantized GGUF
@@ -133,7 +134,8 @@ Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization fla
 - Automatic KV selection uses Q8 when the model is Qwen35MoE with compatible head geometry,
   otherwise FP16. `--poly-kv q8_0` explicitly selects Q8; `--poly-kv fp16` selects FP16.
   Direct engine launches use `--kv` for these overrides.
-  Q8 is supported for the Qwen35MoE families `qwen36`, `ornith`, `tiel` and `minicpmv`, and for `qwen4` (Qwen4-35B-A3B).
+  Q8 is supported for the Qwen35MoE families `qwen36`, `ornith`, `tiel` and `minicpmv`, and for `qwen4` (`qwen4`,
+  `qwen4-gsq`, `qwen4-gsq-swift`).
   Other architectures reject Q8 rather than silently substituting a format.
 
 Setup uses explicit command-line choices first, then saved explicit settings, then these defaults.
@@ -205,7 +207,8 @@ memory keep the 2560 MiB default. Set `--conversation-cache-min-free-mib N` to o
 Options that change the choice: `--batch N` (0 or 1: one slot), `--context N`, `--prompt-batch N`, `--window N`,
 `--ple-direct` / `--ple-mmap`, `--basinkv` (BasinKV on any Mac), `--lossless` (no speed-ups that change answers),
 `--force-fast` (the speed-ups on 48 GB and more too), `--dflash2 PATH` (the DFlash2 drafter; one slot unless `--batch`
-is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly` or `POLYSTRATA_VISION_BIN`),
+is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly`, `engine/build-vision/bin/strata-vision`,
+or `POLYSTRATA_VISION_BIN`; optional `--vision-tokens N`, `--vision-cpu`, `--vision-fast-warmup`),
 `--snap-dtype`, `--conv-cache-mib`, `--shared-prefix-mib`, `--reasoning-budget` and `--trace` (TTRACE events for
 `GET /v1/trace`). `--mode multi`, `linger-batch2`, `single` and `single-lossless` are fixed presets; `--help` says
 what each one passes.
@@ -693,8 +696,6 @@ omitted; passing `--prompt-batch 1024` or setting `STRATA_METAL_AUTOTUNE=0` keep
   autotuned default. Use `0` for eight rows or `all` to test every supported shape.
 - On Apple10, `STRATA_METAL_SMALL_N_MMVQ` selects vector products for small outputs during batched steps.
   With autotune the output limit is 4096. Set it to `0` to disable it or supply a limit from 256 to 16384.
-- `STRATA_METAL_STEP_MOE_CARD=1` lets a 32-row step route experts on the GPU when all experts are cached
-  and the buffers fit. This option is off by default.
 - For tests, `STRATA_METAL_TEST_GPU_CORES` overrides the detected core count. Use a positive integer up to 512.
 
 ### Long prompts on Metal
@@ -767,9 +768,9 @@ weights and activations, so answers can change. Set either mode to `0` to turn i
   Eligible INT8 batches take priority over automatic MPP routing.
   `STRATA_METAL_MOE_I8_MIN_ROWS` defaults to 128 rows per expert. Positive values
   below 64 count as 64. Zero disables the INT8 split.
-- For testing, `STRATA_METAL_DENSE_I8_FORCE=1` and `STRATA_METAL_MOE_I8_FORCE=1`
-  bypass the Apple10 check for their respective modes. Both default to `0`.
-  They still require a mode to be selected and Metal 4 matrix support.
+- For testing, `STRATA_METAL_MOE_I8_FORCE=1` bypasses the Apple10 check for MoE
+  INT8 mode. It defaults to `0` and still requires a mode to be selected and
+  Metal 4 matrix support.
 
 ### Compare two builds on a 5,000-token prompt
 

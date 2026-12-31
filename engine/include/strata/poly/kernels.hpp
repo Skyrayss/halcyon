@@ -341,9 +341,6 @@ void route_rows_consensus(const float* logits, const void* const* slots, int n_e
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
-/// Masked moe_sum: only accumulates pick k when ids[k] >= 0 && table[ids[k]] != nullptr.
-void moe_sum_masked(const float* x, const float* w, float* acc, const int32_t* ids, const void* const* table,
-                    int n, int n_used, int rows, void* stream);
 #if defined(STRATA_GPU_SYCL)
 /// moe_sum() of x as halves (Mmq::mul_half()'s rows), the same order of sums
 void moe_sum_half(const void* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
@@ -416,13 +413,6 @@ struct ExpertBell {
 void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used, int skip_from,
                int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream,
                int rows = 1, bool tail_renorm = false, const float* escale = nullptr);
-/// Asymmetric hybrid cold split: picks up to max_pcie mirrored cold experts (highest multiplicity first) into
-/// tab/fetch for PCIe staging on up_, and sends all remaining cold experts to CPU bell. 100% lossless & graph-safe.
-void bell_ring_hybrid(const void* const* slots, const void* const* far, const int32_t* ids, float* w,
-                      int n_expert, int n_used, int skip_from, int layer, const float* x, float* hx, int n,
-                      uint8_t* stage, size_t stride, void** tab, FarFetch* fetch, int* count,
-                      int max_pcie, int pcie_pct, ExpertBell* bell, uint32_t* seq, void* stream,
-                      int rows = 1, bool tail_renorm = false, const float* escale = nullptr);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
 /// Doorbell ring with Expert Deferral: misses in [0, n_expert) whose min rank across the call's rows is >= defer_from
@@ -737,6 +727,29 @@ void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, co
 void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                            const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                            int n_head, int k_heads, int rows, float norm_eps, void* stream);
+#if defined(STRATA_GPU_METAL)
+/// Whether Metal zero-copy strided GDN and direct FP16 output fusion are enabled
+/// (STRATA_METAL_GDN_STRIDED; default follows --metal-optimize, =0 disables).
+bool metal_gdn_strided_enabled() noexcept;
+/// conv4_silu() reading each row of x with stride `x_stride` floats (0: channels).
+void conv4_silu_strided(const float* x, int x_stride, float* state, const float* w, float* out, int channels, int rows,
+                        void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                        int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+/// gdn_step() reading strided alpha/beta (`ab_stride` floats/row, 0: heads) and z (`z_stride` floats/row,
+/// 0: heads * dim), optionally writing direct FP16 output to `out_h` instead of FP32 `out`.
+void gdn_step_strided(float* qkv, float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
+                      float* state, const float* z, int z_stride, const float* norm, float* out, void* out_h,
+                      int dim, int heads, int keys, int rows, float eps, void* stream,
+                      void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                      int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+/// gdn_step_sigmoid() reading strided alpha/beta (`ab_stride` floats/row, 0: heads) and z (`z_stride` floats/row,
+/// 0: heads * dim), optionally writing direct FP16 output to `out_h` instead of FP32 `out`.
+void gdn_step_sigmoid_strided(float* qkv, float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
+                              float* state, const float* z, int z_stride, const float* norm, float* out, void* out_h,
+                              int dim, int heads, int keys, int rows, float eps, void* stream,
+                              void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                              int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+#endif
 /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
@@ -856,3 +869,13 @@ inline bool native_mmvq_ids_gu_situ_q8(int, const MmvqIdsGuSitu&, int, int, int,
 #endif
 
 }  // namespace strata::poly
+
+#if defined(STRATA_GPU_METAL)
+namespace strata::kernels {
+/// The most columns one native_mmvq() call reads the weights once for: 16 where Apple10's 16-row kernels take the
+/// type and shape (STRATA_METAL_MULR16: =1 the large Q8_0 and Q6_K matrices they measured faster on, =all
+/// every shape they have a kernel for; 0 off, unset follows autotune), 8 otherwise.  A call of more columns than this still
+/// gives the right result, launched once per column.
+int native_mmvq_max_rows(int ggml_type, int n_in, int n_out);
+}  // namespace strata::kernels
+#endif

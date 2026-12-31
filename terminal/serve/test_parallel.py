@@ -6,6 +6,7 @@ wait for a slot, /metrics shows the slots, each request's history row is its own
 goes back to the slot that holds it."""
 import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -96,13 +97,19 @@ print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_read=1" if SR else "") +
       (" bin_tok=1" if BINTOK else "") +
       (" co_read=1" if "--co-read" in args else "") +
+      (" radix_prefix=1" if "--radix-prefix" in args else "") +
+      (f" shared_prefix_mib={args[args.index('--shared-prefix-mib') + 1]} prefix_at=1"
+       if "--shared-prefix-mib" in args else "") +
       (" expert_slots=100 experts=100 all_cached=1" if "--all-cached" in args else "") +
       (" expert_slots=40 experts=100 all_cached=0" if "--partial-cached" in args else "") +
       (" pinned_tokens=0 pinned_slots=0 disk_pins=1" if "--pins" in args else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
           "36-47 (CUDA3), one hand-off per window", file=sys.stderr, flush=True)
-print("READY 4096 stop", flush=True)
+if "--ctx" in args:
+    print(f"READY {int(args[args.index('--ctx') + 1])} stop", flush=True)
+else:
+    print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
 def continued(ids):        # (the whole reply, how much of it the prompt already ends with: a request continued)
     ids = [int(x) for x in ids]
@@ -389,15 +396,15 @@ class ParallelArgs(unittest.TestCase):
         args = engine_args({"args": ["--pack", "p"], "parallel": 2})
         self.assertEqual(args[-2:], ["--batch", "2"])
 
-    def test_strata_poly_takes_sixteen(self):
+    def test_strata_poly_takes_sixty_four(self):
         import contextlib, io
         poly = {"exe": "/e/build/strata-poly"}
-        for n, want, note in ((12, "12", False), (16, "16", False), (20, "16", True)):
+        for n, want, note in ((12, "12", False), (16, "16", False), (64, "64", False), (72, "64", True)):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 r = parallel_args({**poly, "parallel": n}, [])
             self.assertEqual(r, ["--batch", want], n)
-            self.assertEqual("at most 16" in buf.getvalue(), note, n)
+            self.assertEqual("at most 64" in buf.getvalue(), note, n)
 
 
 class DFlash2ChosenWithRequests(unittest.TestCase):
@@ -2263,6 +2270,2438 @@ class BatchFastStreamDrainTests(FakeEngineCase):
         self.assertEqual(batched, ref)
         self.assertEqual(self.engine.slot_claims, set())
         self.assertEqual(self.engine.slot_releasing, set())
+
+
+class SharedPrefixCoalesceTests(FakeEngineCase):
+    """Opt-in shared-prefix suffix coalescing, alone bounce prevention, cancel cleanup, and default-off behavior."""
+
+    def _start_sp(self, slots=4, more=()):
+        self.start(slots=slots, more=("--co-read", "--radix-prefix", "--shared-prefix-mib", "64", "--ctx", "65536", *more))
+
+    def test_coalesce_shared_prefix_defaults_off_when_unset(self):
+        self._start_sp(slots=4)
+        shared = [(i % 200) + 10 for i in range(19000)]
+        prompts = [shared + [((i + 1 + s * 31) % 200) + 10 for i in range(1000)] for s in range(4)]
+
+        lead_cancel = threading.Event()
+        waiter_cancels = [threading.Event() for _ in range(3)]
+        bco_calls = []
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_COALESCE_SHARED_PREFIX", None)
+            self.assertFalse(self.engine._coalesce_shared_prefix_enabled())
+            with mock.patch.object(self.engine, "_send_bco", side_effect=lambda s, p, payload_bytes=None: bco_calls.append((s, len(p)))):
+                now = time.monotonic()
+                with self.engine.slot_cv:
+                    self.engine.arrivals.extend([now] * 4)
+                    for idx in range(3):
+                        self.engine.wait_lens.append([len(prompts[idx + 1]), now, True, prompts[idx + 1], waiter_cancels[idx]])
+                # Default OFF (unset): 20K prompts (> COALESCE_TOKENS) MUST NOT coalesce, preserving baseline behavior.
+                self.assertEqual(self.engine._coalesce(lead_cancel, prompts[0]), 0)
+                self.assertEqual(bco_calls, [])
+            for off_val in ("", "0", "false", "OFF", "no"):
+                with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": off_val}):
+                    self.assertFalse(self.engine._coalesce_shared_prefix_enabled())
+            for on_val in ("1", "true", "TRUE", "on", "yes"):
+                with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": on_val}):
+                    self.assertTrue(self.engine._coalesce_shared_prefix_enabled())
+
+    def test_coalesce_shared_prefix_suffix_budget_and_rollback(self):
+        self._start_sp(slots=4)
+        # 4 prompts of 20,000 tokens sharing 19,000 prefix + 1,000 unique suffix:
+        # full len (20,000) > COALESCE_TOKENS (16,384), but 4 * 1,000 suffix = 4,000 <= 16,384!
+        shared = [(i % 200) + 10 for i in range(19000)]
+        prompts = [shared + [((i + 1 + s * 31) % 200) + 10 for i in range(1000)] for s in range(4)]
+
+        lead_cancel = threading.Event()
+        waiter_cancels = [threading.Event() for _ in range(3)]
+        bco_calls = []
+
+        def fake_send_bco(slot, prompt, payload_bytes=None):
+            bco_calls.append((slot, len(prompt)))
+
+        with mock.patch.object(self.engine, "_send_bco", side_effect=fake_send_bco):
+            now = time.monotonic()
+            with self.engine.slot_cv:
+                self.engine.arrivals.extend([now] * 4)
+                for idx in range(3):
+                    self.engine.wait_lens.append([len(prompts[idx + 1]), now, True, prompts[idx + 1], waiter_cancels[idx]])
+            # Opt-in ON: all 3 shared-prefix followers MUST be picked!
+            with mock.patch.dict(server.os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+                picked = self.engine._coalesce(lead_cancel, prompts[0])
+            self.assertEqual(picked, 3)
+            self.assertEqual(len(bco_calls), 3)
+            # Every picked waiter got a pre-assigned slot and active_decode permit.
+            preslots = [getattr(c, "_strata_preslot", None) for c in waiter_cancels]
+            self.assertEqual(len({s for s in preslots if s is not None}), 3)
+            # Clean up pre-assigned slots via cancel helper and verify zero leaks.
+            for c in waiter_cancels:
+                self.engine._release_preslot(c)
+            self.assertFalse(any(self.engine.slot_busy))
+            self.assertEqual(self.engine.slot_claims, set())
+            self.assertEqual(self.engine.active_decode_slots, set())
+            self.assertEqual(self.engine.slot_live, [None] * 4)
+
+            # Explicit OFF: STRATA_COALESCE_SHARED_PREFIX=0 MUST reject 20K prompts (> COALESCE_TOKENS).
+            bco_calls.clear()
+            waiter_cancels2 = [threading.Event() for _ in range(3)]
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                for idx in range(3):
+                    self.engine.wait_lens.append([len(prompts[idx + 1]), now, True, prompts[idx + 1], waiter_cancels2[idx]])
+            with mock.patch.dict(server.os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "0"}):
+                picked_off = self.engine._coalesce(lead_cancel, prompts[0])
+            self.assertEqual(picked_off, 0)
+            self.assertEqual(bco_calls, [])
+
+            # Independent non-shared 20K prompts (lcp=0) MUST NOT coalesce even when shared-prefix is ON!
+            indep_prompts = [[((i + 5 + s * 53) % 200) + 10 for i in range(20000)] for s in range(4)]
+            indep_cancels = [threading.Event() for _ in range(3)]
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                for idx in range(3):
+                    self.engine.wait_lens.append([len(indep_prompts[idx + 1]), now, True, indep_prompts[idx + 1], indep_cancels[idx]])
+            with mock.patch.dict(server.os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+                picked_indep = self.engine._coalesce(lead_cancel, indep_prompts[0])
+            self.assertEqual(picked_indep, 0)
+
+            # 2-request shared-prefix burst (below COALESCE_MIN_REQS=3) still coalesces the waiting shared follower,
+            # while a follower whose suffix overflows COALESCE_TOKENS is rejected cleanly.
+            bco_calls.clear()
+            ok_c, big_c = threading.Event(), threading.Event()
+            big_prompt = shared + [42] * 16000  # eff_lead(1000) + ok(1000) + big(16000) = 18000 > 16384
+            with self.engine.slot_cv:
+                self.engine.arrivals.clear()
+                self.engine.arrivals.append(now)
+                self.engine.wait_lens.clear()
+                self.engine.wait_lens.append([len(prompts[1]), now, True, prompts[1], ok_c])
+                self.engine.wait_lens.append([len(big_prompt), now, True, big_prompt, big_c])
+            with mock.patch.dict(server.os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+                picked_two = self.engine._coalesce(lead_cancel, prompts[0])
+            self.assertEqual(picked_two, 1)
+            self.assertIsNotNone(getattr(ok_c, "_strata_preslot", None))
+            self.assertIsNone(getattr(big_c, "_strata_preslot", None))
+            self.engine._release_preslot(ok_c)
+
+            # Already-cancelled waiter is skipped and never leaks a slot.
+            bco_calls.clear()
+            dead_c = threading.Event()
+            dead_c.set()
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                self.engine.wait_lens.append([len(prompts[1]), now, True, prompts[1], dead_c])
+            with mock.patch.dict(server.os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+                self.assertEqual(self.engine._coalesce(lead_cancel, prompts[0]), 0)
+            self.assertFalse(any(self.engine.slot_busy))
+
+    def test_no_solo_gen_bounce_when_burst_arrives_within_coalesce_wait(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        shared = [65 + (i % 26) for i in range(1500)]
+        p0 = shared + [65 + ((i + 1) % 26) for i in range(60)]
+        p1 = shared + [65 + ((i + 7) % 26) for i in range(60)]
+        out, errs = {}, []
+
+        def run(idx, prompt, delay_s):
+            if delay_s:
+                time.sleep(delay_s)
+            try:
+                out[idx] = [t for t in self.engine.generate_batched(prompt, 16, {}, threading.Event()) if t is not None]
+            except Exception as e:
+                errs.append((idx, repr(e)))
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 60):
+            t0 = threading.Thread(target=run, args=(0, p0, 0.0))
+            t1 = threading.Thread(target=run, args=(1, p1, 0.015))
+            t0.start()
+            t1.start()
+            t0.join(30)
+            t1.join(30)
+
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 2)
+        lines = self.log.read_text().splitlines()
+        self.assertFalse(any(l.startswith("GEN ") for l in lines), f"expected zero solo GEN bounce; log={lines}")
+        self.assertTrue(any(l.startswith("BCO ") for l in lines), f"expected BCO coalescing; log={lines}")
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.active_decode_slots, set())
+
+    def test_coalesced_follower_reports_reused_and_cleans_up_on_cancel(self):
+        self._start_sp(slots=4)
+        # Verify _control() preserves engine-reported RESUME <reused> for a pre-assigned coalesced slot.
+        q = server.queue.Queue()
+        q.put("BCOK 1 20000")
+        q.put("RESUME 19000")
+        q.put("T 77")
+        q.put("DONE 1 20000 10.0 1.0 length 0 0 19000 0 0 0 0 0.0 1000 0")
+        q.put("BADM 1 1")
+        live = {
+            "slot": 1, "request_id": "req-co", "state": "reading", "prefill_started": True,
+            "prompt_tokens": 20000, "prompt_total": 20000, "prompt_read": 0,
+            "prompt_reused": 0, "initial_reused": None, "generated": 0,
+            "started": time.time(), "first_token": None,
+        }
+        toks = []
+        self.engine._ctl_mode, self.engine._ctl_result = "batch", None
+        list(self.engine._control(threading.Event(), toks.append, lines_q=q, phase="admit", prompt_len=20000, live=live))
+        self.assertEqual(toks, [77])
+        self.assertEqual(live["prompt_reused"], 19000)
+        self.assertEqual(live["initial_reused"], 19000)
+        self.assertEqual(self.engine.last["reused"], 19000)
+
+        # Verify cancelling a follower while waiting on ctl releases its _strata_preslot cleanly.
+        cancel = threading.Event()
+        with self.engine.slot_cv:
+            self.engine.slot_busy[2] = True
+            self.engine.slot_claims.add(2)
+            self.engine.active_decode_slots.add(2)
+            self.engine.slot_live[2] = dict(live, slot=2)
+            cancel._strata_preslot = 2
+            cancel._strata_preslot_gen = self.engine.gen
+            cancel._strata_co = True
+        with self.engine.ctl:
+            cancel.set()
+            res = None
+            gen = self.engine._take_control(cancel, 20000, new=True, prompt=[1] * 20000)
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as si:
+                res = si.value
+        self.assertFalse(res)
+        self.assertFalse(self.engine.slot_busy[2])
+        self.assertNotIn(2, self.engine.slot_claims)
+        self.assertNotIn(2, self.engine.active_decode_slots)
+        self.assertIsNone(self.engine.slot_live[2])
+
+    def test_solo_wait_cancel_exits_without_sending_and_skips_when_disabled(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        p = [65 + (i % 26) for i in range(1500)]
+        cancel = threading.Event()
+
+        def cancel_soon():
+            time.sleep(0.025)
+            cancel.set()
+            with self.engine.slot_cv:
+                self.engine.slot_cv.notify_all()
+
+        t_cancel = threading.Thread(target=cancel_soon)
+        t_cancel.start()
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 200):
+            toks = [t for t in self.engine.generate_batched(p, 16, {}, cancel) if t is not None]
+        t_cancel.join(5)
+        self.assertEqual(toks, [])
+        sent = self.log.read_text().splitlines() if self.log.exists() else []
+        self.assertEqual(sent, [], f"canceled request during solo wait must send nothing; log={sent}")
+        # Verify ctl was released cleanly (can acquire immediately) and no slots leaked.
+        self.assertTrue(self.engine.ctl.acquire(blocking=False))
+        self.engine.ctl.release()
+        self.assertEqual(self.engine.slot_claims, set())
+
+        # Default OFF (unset) and explicit STRATA_COALESCE_SHARED_PREFIX=0: solo wait does NOT sleep COALESCE_WAIT_MS.
+        for env_patch in (None, "0"):
+            send_delays = []
+            orig_send_gen = self.engine._send_gen
+
+            def spy_send_gen(*a, **kw):
+                send_delays.append(time.monotonic() - t0)
+                return orig_send_gen(*a, **kw)
+
+            t0 = time.monotonic()
+            with mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen):
+                with mock.patch.dict(server.os.environ, {}, clear=False):
+                    if env_patch is None:
+                        server.os.environ.pop("STRATA_COALESCE_SHARED_PREFIX", None)
+                    else:
+                        server.os.environ["STRATA_COALESCE_SHARED_PREFIX"] = env_patch
+                    with mock.patch.object(server, "COALESCE_WAIT_MS", 500):
+                        out = [t for t in self.engine.generate_batched(p, 4, {}, threading.Event()) if t is not None]
+            self.assertTrue(len(out) > 0)
+            self.assertTrue(send_delays and send_delays[0] < 0.15,
+                            f"solo wait must be gated on shared-prefix enable (env={env_patch!r}); GEN sent after {send_delays}")
+
+    def test_no_double_sleep_after_solo_wait_wakes_for_burst(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        shared = [65 + (i % 26) for i in range(1500)]
+        p0 = shared + [65 + ((i + 1) % 26) for i in range(60)]
+        p1 = shared + [65 + ((i + 7) % 26) for i in range(60)]
+        p2 = shared + [65 + ((i + 13) % 26) for i in range(60)]
+        out, errs = {}, []
+        skip_waits = []
+        leader_sleeps = []
+        bgen_delays = []
+        orig_coalesce = self.engine._coalesce
+        orig_send_gen = self.engine._send_gen
+        orig_sleep = server.time.sleep
+
+        def spy_coalesce(cancel, lead_prompt, skip_wait=False):
+            skip_waits.append(skip_wait)
+            if skip_wait:
+                with mock.patch.object(server.time, "sleep", side_effect=lambda s: (leader_sleeps.append(s), orig_sleep(s))):
+                    return orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait)
+            return orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait)
+
+        def spy_send_gen(cmd, *a, **kw):
+            if cmd == "BGEN":
+                bgen_delays.append(time.monotonic() - t0_wall)
+            return orig_send_gen(cmd, *a, **kw)
+
+        def run(idx, prompt, delay_s):
+            if delay_s:
+                orig_sleep(delay_s)
+            try:
+                out[idx] = [t for t in self.engine.generate_batched(prompt, 8, {}, threading.Event()) if t is not None]
+            except Exception as e:
+                errs.append((idx, repr(e)))
+
+        t0_wall = time.monotonic()
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+            with mock.patch.object(self.engine, "_coalesce", side_effect=spy_coalesce):
+                with mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen):
+                    with mock.patch.object(server, "COALESCE_WAIT_MS", 300):
+                        t0 = threading.Thread(target=run, args=(0, p0, 0.0))
+                        t1 = threading.Thread(target=run, args=(1, p1, 0.02))
+                        t2 = threading.Thread(target=run, args=(2, p2, 0.02))
+                        t0.start()
+                        t1.start()
+                        t2.start()
+                        t0.join(30)
+                        t1.join(30)
+                        t2.join(30)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 3)
+        self.assertTrue(skip_waits and skip_waits[0] is True, f"leader must pass skip_wait=True; got {skip_waits}")
+        self.assertEqual(leader_sleeps, [], f"_coalesce must not sleep again when skip_wait=True; slept {leader_sleeps}")
+        self.assertTrue(bgen_delays and bgen_delays[0] < 0.15,
+                        f"leader must send BGEN immediately upon waking (~20ms), not after 300ms; got {bgen_delays}")
+
+    def test_solo_wait_early_tokenizing_wakeup_keeps_coalesce_burst_wait(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        shared = [65 + (i % 26) for i in range(1500)]
+        prompts = [shared + [65 + ((i + 1 + 6 * s) % 26) for i in range(60)] for s in range(4)]
+        out, errs = {}, []
+        skip_waits = []
+        picked_counts = []
+        leader_in_coalesce = threading.Event()
+        followers_go = threading.Event()
+        orig_coalesce = self.engine._coalesce
+        orig_sleep = server.time.sleep
+
+        def spy_coalesce(cancel, lead_prompt, skip_wait=False):
+            skip_waits.append(skip_wait)
+            leader_in_coalesce.set()
+            n = orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait)
+            picked_counts.append(n)
+            return n
+
+        def run_leader():
+            try:
+                out[0] = [t for t in self.engine.generate_batched(prompts[0], 8, {}, threading.Event()) if t is not None]
+            except Exception as e:
+                errs.append((0, repr(e)))
+
+        def run_tok_follower():
+            orig_sleep(0.025)
+            cancel = threading.Event()
+            tok = self.engine.begin_tokenizing(cancel)
+            try:
+                leader_in_coalesce.wait(5.0)
+                followers_go.set()
+                orig_sleep(0.005)
+                out[1] = [t for t in self.engine.generate_batched(prompts[1], 8, {}, cancel) if t is not None]
+            except Exception as e:
+                errs.append((1, repr(e)))
+            finally:
+                self.engine.end_tokenizing(tok)
+
+        def run_late_follower(idx, delay_s):
+            followers_go.wait(5.0)
+            if delay_s:
+                orig_sleep(delay_s)
+            try:
+                out[idx] = [t for t in self.engine.generate_batched(prompts[idx], 8, {}, threading.Event()) if t is not None]
+            except Exception as e:
+                errs.append((idx, repr(e)))
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(self.engine, "_coalesce", side_effect=spy_coalesce), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 200):
+            threads = [
+                threading.Thread(target=run_leader),
+                threading.Thread(target=run_tok_follower),
+                threading.Thread(target=run_late_follower, args=(2, 0.0)),
+                threading.Thread(target=run_late_follower, args=(3, 0.040)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 4)
+        self.assertTrue(skip_waits and skip_waits[0] is False,
+                        f"leader woken solely by in-flight tokenizing must pass skip_wait=False; got {skip_waits}")
+        self.assertTrue(picked_counts and picked_counts[0] >= 3,
+                        f"leader must gather late burst followers instead of splitting early; picked={picked_counts}")
+
+    def test_cold_cache_unconfirmed_follower_recoalesces_waiting_siblings(self):
+        self._start_sp(slots=4)
+        shared = [(i % 200) + 10 for i in range(19000)]
+        prompts = [shared + [((i + 1 + s * 31) % 200) + 10 for i in range(1000)] for s in range(4)]
+
+        c0, c1, c2, c3 = [threading.Event() for _ in range(4)]
+        bco_sent = []
+
+        def fake_send_bco(slot, prompt, payload_bytes=None):
+            bco_sent.append((slot, len(prompt)))
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}), \
+             mock.patch.object(self.engine, "_send_bco", side_effect=fake_send_bco):
+            now = time.monotonic()
+            # Leader occupies slot 0; followers 1..3 wait in wait_lens.
+            with self.engine.slot_cv:
+                self.engine._claim_slot(0)
+                self.engine.active_decode_slots.add(0)
+                self.engine.arrivals.extend([now] * 4)
+                self.engine.wait_lens.append([len(prompts[1]), now, True, prompts[1], c1])
+                self.engine.wait_lens.append([len(prompts[2]), now, True, prompts[2], c2])
+                self.engine.wait_lens.append([len(prompts[3]), now, True, prompts[3], c3])
+            # Cold-cache leader coalesces followers 1..3 into preslots 1, 2, 3.
+            self.assertEqual(self.engine._coalesce(c0, prompts[0], skip_wait=True), 3)
+            s1, s2, s3 = c1._strata_preslot, c2._strata_preslot, c3._strata_preslot
+            self.assertEqual(len({s1, s2, s3}), 3)
+            self.assertEqual(self.engine.slot_co_ok, set())
+
+            # Engine skipped BCO (lead_resumed == 0 -> no BCOK emitted!).
+            # Follower 1 takes ctl (leaves wait_lens), sees s1 NOT in slot_co_ok, and re-coalesces followers 2 & 3!
+            bco_sent.clear()
+            with self.engine.slot_cv:
+                self.engine.wait_lens = [e for e in self.engine.wait_lens if e[4] is not c1]
+            self.assertNotIn(s1, self.engine.slot_co_ok)
+            re_picked = self.engine._coalesce(c1, prompts[1], skip_wait=True)
+            self.assertEqual(re_picked, 2)
+            self.assertEqual({s for s, _ in bco_sent}, {s2, s3})
+            self.assertEqual(len(self.engine.active_decode_slots), 4)
+
+            # Now simulate BCOK confirming s2 and s3: subsequent _coalesce() must NOT re-BCO confirmed slots!
+            bco_sent.clear()
+            with self.engine.slot_cv:
+                self.engine.slot_co_ok.add(s2)
+                self.engine.slot_co_ok.add(s3)
+            self.assertEqual(self.engine._coalesce(c1, prompts[1], skip_wait=True), 0)
+            self.assertEqual(bco_sent, [])
+
+            # Clean up all slots cleanly.
+            for c in (c1, c2, c3):
+                self.engine._release_preslot(c)
+            with self.engine.slot_cv:
+                self.engine.slot_busy[0] = False
+                self.engine.slot_claims.discard(0)
+                self.engine.active_decode_slots.discard(0)
+            self.assertEqual(self.engine.slot_co_ok, set())
+            self.assertEqual(self.engine.slot_claims, set())
+            self.assertEqual(self.engine.active_decode_slots, set())
+
+    def test_tokenizing_reqs_burst_captures_all_followers_with_zero_coalesce_wait(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        shared = [65 + (i % 26) for i in range(19000)]
+        prompts = [shared + [65 + ((i + 1 + s * 5) % 26) for i in range(200)] for s in range(4)]
+        cancels = [threading.Event() for _ in range(4)]
+        out, errs = {}, []
+        bco_batches = []
+        orig_coalesce = self.engine._coalesce
+
+        def spy_coalesce(cancel, lead_prompt, skip_wait=False):
+            n = orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait)
+            bco_batches.append(n)
+            return n
+
+        # All 4 HTTP requests arrive together and register in-flight tokenization before thread 0 enters generate_batched.
+        for c in cancels:
+            self.engine.begin_tokenizing(c)
+        self.assertEqual(self.engine._tokenizing_reqs, 4)
+
+        def run(idx, tok_delay_s):
+            try:
+                if tok_delay_s:
+                    time.sleep(tok_delay_s)
+                out[idx] = [t for t in self.engine.generate_batched(prompts[idx], 8, {}, cancels[idx]) if t is not None]
+            except Exception as e:
+                errs.append((idx, repr(e)))
+            finally:
+                self.engine.end_tokenizing(cancels[idx])
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+            with mock.patch.object(self.engine, "_coalesce", side_effect=spy_coalesce):
+                with mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                    threads = [
+                        threading.Thread(target=run, args=(0, 0.0)),
+                        threading.Thread(target=run, args=(1, 0.015)),
+                        threading.Thread(target=run, args=(2, 0.030)),
+                        threading.Thread(target=run, args=(3, 0.045)),
+                    ]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(30)
+
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 4)
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+        lines = self.log.read_text().splitlines()
+        self.assertFalse(any(l.startswith("GEN ") for l in lines), f"leader must not take solo GEN during burst; log={lines}")
+        self.assertTrue(bco_batches and bco_batches[0] == 3, f"leader must capture all 3 followers in ONE BCO batch; got {bco_batches}")
+        # Verify the first 3 BCO commands preceded the first BGEN command in engine stdin log.
+        first_bgen = next(i for i, l in enumerate(lines) if l.startswith("BGEN "))
+        bcos_before = [l for l in lines[:first_bgen] if l.startswith("BCO ")]
+        self.assertEqual(len(bcos_before), 3, f"expected 3 BCOs before first BGEN; log={lines[:10]}")
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.active_decode_slots, set())
+
+    def test_tokenizing_reqs_single_stream_zero_wait_solo_gen(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        p = [65 + (i % 26) for i in range(1500)]
+        cancel = threading.Event()
+        coalesce_calls = []
+        send_delays = []
+        orig_send_gen = self.engine._send_gen
+
+        def spy_send_gen(*a, **kw):
+            send_delays.append(time.monotonic() - t0)
+            return orig_send_gen(*a, **kw)
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+            with self.engine.track_tokenizing(cancel):
+                self.assertEqual(self.engine._tokenizing_reqs, 1)
+                t0 = time.monotonic()
+                with mock.patch.object(self.engine, "_coalesce", side_effect=lambda *a, **kw: (coalesce_calls.append(1), 0)[1]):
+                    with mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen):
+                        with mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                            out = [t for t in self.engine.generate_batched(p, 4, {}, cancel) if t is not None]
+        self.assertTrue(len(out) > 0)
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+        self.assertEqual(coalesce_calls, [], "lone single-stream request must bypass _coalesce and take solo GEN")
+        self.assertTrue(send_delays and send_delays[0] < 0.05, f"expected 0-wait solo GEN, delayed {send_delays}")
+        lines = self.log.read_text().splitlines()
+        self.assertTrue(any(l.startswith("GEN ") for l in lines), f"expected solo GEN; log={lines}")
+
+    def test_tokenizing_reqs_error_and_leader_cancel_wake_immediately(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        p = [65 + (i % 26) for i in range(1500)]
+        sib_cancel = threading.Event()
+        lead_cancel = threading.Event()
+        bgen_delays = []
+        orig_send_gen = self.engine._send_gen
+
+        def spy_send_gen(cmd, *a, **kw):
+            if cmd == "BGEN":
+                bgen_delays.append(time.monotonic() - t0)
+            return orig_send_gen(cmd, *a, **kw)
+
+        def failing_sibling():
+            try:
+                with self.engine.track_tokenizing(sib_cancel):
+                    time.sleep(0.015)
+                    raise ValueError("bad request during prepare")
+            except ValueError:
+                pass
+
+        t_sib = threading.Thread(target=failing_sibling)
+        t_sib.start()
+        # Wait briefly until sibling registered in _tokenizing_reqs.
+        deadline = time.monotonic() + 2.0
+        while self.engine._tokenizing_reqs == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(self.engine._tokenizing_reqs, 1)
+
+        t0 = time.monotonic()
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+            with mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen):
+                with mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                    out = [t for t in self.engine.generate_batched(p, 4, {}, lead_cancel) if t is not None]
+        t_sib.join(5)
+        self.assertTrue(len(out) > 0)
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+        self.assertTrue(bgen_delays and bgen_delays[0] < 0.08,
+                        f"sibling error must wake leader immediately (not hit 150ms cap); got {bgen_delays}")
+
+        # Leader canceled while waiting in _coalesce() for a sibling's _tokenizing_reqs exits without sending BGEN.
+        sent_before = len(self.log.read_text().splitlines())
+        slow_sib = threading.Event()
+        self.engine.begin_tokenizing(slow_sib)
+        lead_cancel2 = threading.Event()
+
+        def cancel_leader():
+            time.sleep(0.015)
+            lead_cancel2.set()
+            with self.engine.slot_cv:
+                self.engine.slot_cv.notify_all()
+
+        t_c = threading.Thread(target=cancel_leader)
+        t_c.start()
+        try:
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+                with mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                    out2 = [t for t in self.engine.generate_batched(p, 4, {}, lead_cancel2) if t is not None]
+        finally:
+            t_c.join(5)
+            self.engine.end_tokenizing(slow_sib)
+        self.assertEqual(out2, [])
+        sent_after = len(self.log.read_text().splitlines())
+        self.assertEqual(sent_after, sent_before, "canceled leader in _coalesce must send nothing to engine")
+        self.assertTrue(self.engine.ctl.acquire(blocking=False))
+        self.engine.ctl.release()
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.active_decode_slots, set())
+
+    def test_tokenizing_prefix_sig_skips_150ms_wait_for_independent_long_prompts(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        # 4 independent 64K prompts with distinct 4 KiB prefix_sig and est_tokens=64000 (> COALESCE_TOKENS // 2).
+        # Leader finishes tokenizing while 3 siblings are still tokenizing: leader MUST skip the
+        # 150 ms _tokenizing_reqs wait immediately (< 20 ms) instead of blocking!
+        lead_prompt = [65 + (i % 26) for i in range(4500)]
+        cancels = [threading.Event() for _ in range(4)]
+        sigs = [hash(f"indep-doc-{idx}-" + ("x" * 4096)) for idx in range(4)]
+        for idx, c in enumerate(cancels):
+            self.engine.begin_tokenizing(c, prefix_sig=sigs[idx], est_tokens=64000)
+        self.assertEqual(self.engine._tokenizing_reqs, 4)
+
+        bgen_delays = []
+        orig_send_gen = self.engine._send_gen
+
+        def spy_send_gen(cmd, *a, **kw):
+            if cmd == "BGEN":
+                bgen_delays.append(time.monotonic() - t0)
+            return orig_send_gen(cmd, *a, **kw)
+
+        try:
+            t0 = time.monotonic()
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+                with mock.patch.object(self.engine, "_send_gen", side_effect=spy_send_gen):
+                    with mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                        out = [t for t in self.engine.generate_batched(lead_prompt, 4, {}, cancels[0]) if t is not None]
+        finally:
+            for c in cancels:
+                self.engine.end_tokenizing(c)
+
+        self.assertTrue(len(out) > 0)
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+        self.assertTrue(bgen_delays, "expected leader BGEN")
+        self.assertLess(
+            bgen_delays[0], 0.020,
+            f"independent 64K burst with distinct prefix_sig must skip 150 ms wait (< 20 ms); delayed {bgen_delays[0]*1000:.1f} ms",
+        )
+        # Also verify direct _coalesce() returns 0 in < 20 ms while 3 distinct long siblings remain tokenizing.
+        sib_cancels = [threading.Event() for _ in range(3)]
+        lead_c = threading.Event()
+        lead_c._strata_prefix_sig = hash("lead-unique-" + ("a" * 4096))
+        for idx, sc in enumerate(sib_cancels):
+            self.engine.begin_tokenizing(sc, prefix_sig=hash(f"other-unique-{idx}-" + ("b" * 4096)), est_tokens=64000)
+        try:
+            t_co = time.monotonic()
+            with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+                with mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                    picked = self.engine._coalesce(lead_c, lead_prompt, skip_wait=True)
+            dt_co = time.monotonic() - t_co
+        finally:
+            for sc in sib_cancels:
+                self.engine.end_tokenizing(sc)
+        self.assertEqual(picked, 0)
+        self.assertLess(dt_co, 0.020, f"_coalesce() must skip 150 ms wait for distinct long prompts; took {dt_co*1000:.1f} ms")
+
+    def test_tokenizing_prefix_sig_waits_and_coalesces_shared_32k_burst(self):
+        self._start_sp(slots=4, more=("--bintok",))
+        # 4 shared-prefix long prompts (> COALESCE_TOKENS) with identical first 4 KiB prefix_sig and est_tokens=32000.
+        # Matching prefix_sig MUST keep the leader waiting for all 3 followers and capture them in ONE BCO batch!
+        shared = [65 + (i % 26) for i in range(4000)]
+        prompts = [shared + [65 + ((i + 1 + s * 5) % 26) for i in range(500)] for s in range(4)]
+        cancels = [threading.Event() for _ in range(4)]
+        shared_sig = hash("shared-32k-prefix-" + ("z" * 4096))
+        for c in cancels:
+            self.engine.begin_tokenizing(c, prefix_sig=shared_sig, est_tokens=32000)
+        self.assertEqual(self.engine._tokenizing_reqs, 4)
+
+        out, errs, bco_batches = {}, [], []
+        orig_coalesce = self.engine._coalesce
+
+        def spy_coalesce(cancel, lead_prompt, skip_wait=False):
+            n = orig_coalesce(cancel, lead_prompt, skip_wait=skip_wait)
+            bco_batches.append(n)
+            return n
+
+        def run(idx, tok_delay_s):
+            try:
+                if tok_delay_s:
+                    time.sleep(tok_delay_s)
+                out[idx] = [t for t in self.engine.generate_batched(prompts[idx], 8, {}, cancels[idx]) if t is not None]
+            except Exception as e:
+                errs.append((idx, repr(e)))
+            finally:
+                self.engine.end_tokenizing(cancels[idx])
+
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}):
+            with mock.patch.object(self.engine, "_coalesce", side_effect=spy_coalesce):
+                with mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+                    threads = [
+                        threading.Thread(target=run, args=(0, 0.0)),
+                        threading.Thread(target=run, args=(1, 0.020)),
+                        threading.Thread(target=run, args=(2, 0.040)),
+                        threading.Thread(target=run, args=(3, 0.060)),
+                    ]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(30)
+
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 4)
+        self.assertEqual(self.engine._tokenizing_reqs, 0)
+        self.assertTrue(
+            bco_batches and bco_batches[0] == 3,
+            f"shared 32K burst with matching prefix_sig must capture all 3 followers in ONE BCO batch; got {bco_batches}",
+        )
+        lines = self.log.read_text().splitlines()
+        first_bgen = next(i for i, l in enumerate(lines) if l.startswith("BGEN "))
+        bcos_before = [l for l in lines[:first_bgen] if l.startswith("BCO ")]
+        self.assertEqual(len(bcos_before), 3, f"expected 3 BCOs before first BGEN; log={lines[:10]}")
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.active_decode_slots, set())
+
+
+def _make_mini_bpe_tokenizer(raw: bool = False, pre: str = "qwen4"):
+    """Build a small real strata_tokenizer.Tokenizer (byte-level BPE + specials) in memory without external packs."""
+    import strata_tokenizer as st
+
+    if raw:
+        # Gemma4-style raw UTF-8 vocab: ASCII printable + newline + <0x00>..<0xFF> + specials
+        tokens = [f"<0x{b:02X}>" for b in range(256)]
+        token_types = [6] * 256
+        seen = set(tokens)
+        for ch in ["\n", st.SPACE] + [chr(c) for c in range(33, 127)]:
+            if ch not in seen:
+                seen.add(ch)
+                tokens.append(ch)
+                token_types.append(1)
+        merges = []
+        for a, b in [("t", "h"), ("th", "e"), ("i", "n"), ("e", "r"), ("r", "o"), ("ro", "w"),
+                     (st.SPACE, "t"), (st.SPACE + "t", "h"), (st.SPACE + "th", "e"),
+                     (st.SPACE, st.SPACE), (st.SPACE * 2, st.SPACE * 2),
+                     ("\n", "\n")]:
+            ab = a + b
+            if ab not in seen:
+                seen.add(ab)
+                tokens.append(ab)
+                token_types.append(1)
+            merges.append(f"{a} {b}")
+        for sp, ty in (("<|im_start|>", 3), ("<|im_end|>", 3), ("<|endoftext|>", 3), ("<think>", 4), ("</think>", 4)):
+            tokens.append(sp)
+            token_types.append(ty)
+        return st.Tokenizer(tokens, merges, token_types, pre="gemma4")
+
+    b2u = st.BYTE_TO_UNICODE
+    tokens = [b2u[b] for b in range(256)]
+    token_types = [1] * 256
+    seen = set(tokens)
+
+    def m(s: str) -> str:
+        return "".join(b2u[b] for b in s.encode("utf-8"))
+
+    # Realistic multi-byte BPE merges (words, leading-space words, punctuation+newline, CJK bytes)
+    pairs = [
+        ("t", "h"), ("th", "e"), ("i", "n"), ("e", "r"), ("o", "n"), ("a", "n"),
+        ("r", "o"), ("ro", "w"), ("m", "e"), ("me", "t"), ("met", "r"), ("metr", "i"), ("metri", "c"),
+        (" ", "t"), (" t", "h"), (" th", "e"), (" ", "s"), (" s", "t"), (" st", "a"), (" sta", "t"),
+        (" ", "q"), (" q", "u"), (" qu", "e"), (" que", "r"), (" quer", "y"),
+        ("s", "u"), ("su", "p"), ("sup", "er"), ("f", "r"), ("fr", "a"), ("fra", "g"),
+        (".", "\n"), ("\n", "\n"), ("\n", "/"), ("/", "/"), (" ", " "), ("  ", "  "),
+        ("\t", "\t"), ("\r", "\n"),
+    ]
+    merges = []
+    for a_raw, b_raw in pairs:
+        a, b = m(a_raw), m(b_raw)
+        ab = a + b
+        if ab not in seen:
+            seen.add(ab)
+            tokens.append(ab)
+            token_types.append(1)
+        merges.append(f"{a} {b}")
+    # Also add a multi-byte UTF-8 CJK merge on raw UTF-8 bytes of "你" and "好"
+    for ch in ("你", "好", "世", "界"):
+        bs = ch.encode("utf-8")
+        u0, u1, u2 = b2u[bs[0]], b2u[bs[1]], b2u[bs[2]]
+        if u0 + u1 not in seen:
+            seen.add(u0 + u1)
+            tokens.append(u0 + u1)
+            token_types.append(1)
+            merges.append(f"{u0} {u1}")
+        if u0 + u1 + u2 not in seen:
+            seen.add(u0 + u1 + u2)
+            tokens.append(u0 + u1 + u2)
+            token_types.append(1)
+            merges.append(f"{u0 + u1} {u2}")
+    for sp, ty in (("<|im_start|>", 3), ("<|im_end|>", 3), ("<|endoftext|>", 3), ("<think>", 4), ("</think>", 4)):
+        tokens.append(sp)
+        token_types.append(ty)
+    return st.Tokenizer(tokens, merges, token_types, pre=pre)
+
+
+class SharedPrefixTokCacheTests(unittest.TestCase):
+    def _make_service(self, tok, max_context: int = 1 << 20):
+        tpl = ChatTemplate(Path(__file__).resolve().parent / "chat_template.jinja")
+        eng = server.MockEngine(tok, "ok", max_context=max_context)
+        return Service(eng, tok, tpl)
+
+    def test_32k_shared_prefix_bit_exact_with_real_bpe_and_fast_path(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        self.assertIsNotNone(svc.prompts)
+
+        # Single-message ~130 KiB shared prefix: PromptEncoder only has <|im_start|> at char 12,
+        # so opt-in STRATA_SHARED_PREFIX_TOK_CACHE=1 reuses the ~130 KiB prefix and encodes only the short tail.
+        shared = "".join(
+            f"row_{i:04d}: the metric status on node_{i % 37} is ok latency={(i * 13) % 997}.{(i * 7) % 100:02d}ms.\n"
+            for i in range(2100)
+        )
+        self.assertGreater(len(shared), 120_000)
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            prime_msgs = [{"role": "user", "content": shared + "Acknowledge READY."}]
+            prime_ids = svc.encode_prompt(prime_msgs, None, {})
+            self.assertEqual(prime_ids, tok.encode(svc.render_prompt(prime_msgs, None, {}), parse_special=True))
+            self.assertEqual(svc._shared_prefix_tok_hits, 0)
+
+            encoded_lens = []
+            orig_encode = tok.encode
+
+            def spy_encode(text, *a, **kw):
+                encoded_lens.append(len(text))
+                return orig_encode(text, *a, **kw)
+
+            with mock.patch.object(tok, "encode", side_effect=spy_encode):
+                for idx in range(4):
+                    suffix = f"Unique query {idx}: " + "".join(
+                        f"inspect shard {idx * 100 + j} metric={j * 11}\n" for j in range(30)
+                    )
+                    msgs = [{"role": "user", "content": shared + suffix}]
+                    got = svc.encode_prompt(msgs, None, {})
+                    want = orig_encode(svc.render_prompt(msgs, None, {}), parse_special=True)
+                    self.assertEqual(got, want, f"req {idx} must be 100% bit-exact")
+
+        self.assertEqual(svc._shared_prefix_tok_hits, 4)
+        self.assertEqual(len(encoded_lens), 4)
+        for n_chars in encoded_lens:
+            self.assertLess(n_chars, 4096, f"expected only short tail encoded, got {n_chars} chars")
+        self.assertGreater(svc.prompts.last_reused, 120_000)
+
+    def test_tricky_bpe_boundaries_utf8_emoji_whitespace_specials_and_plain_spans(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        ref = self._make_service(tok)
+        ref.prompts = None
+
+        base_lines = "".join(f"row_{i:04d}: the metric status value={i * 7}\n" for i in range(180))
+        cjk_emoji = ("你好，世界！系统状态正常。测试数据：" * 220) + ("🚀🎉👨‍👩‍👧‍👦 e\u0301\u0301 " * 40)
+        minified_json = "{" + ",".join(f'"k{i}":{i * 7}' for i in range(450))
+        prose_no_nl = "the quick metric status on node alpha runs well " * 140
+        # 1 unusable newline next to a quoted special inside [lo_start, hi_start], preceded by clean non-raw prose
+        blocked_nl = (
+            "the quick metric status on node beta runs well " * 120
+            + "near_end_block </think>\n<|im_end|> "
+            + "trailing_word_chain " * 16
+        )
+
+        scenarios = [
+            ("mid_word_divergence", base_lines + "supercalifragilistic", base_lines + "supercalifragiXXXXXX", True),
+            ("trailing_ws_tabs_crlf", base_lines + "   \t\t\r\n\r\n  foo", base_lines + "   \t  bar", True),
+            ("cjk_emoji_no_nl", cjk_emoji + "问题一：分析日志🚀", cjk_emoji + "问题二：总结指标🎉", True),
+            ("minified_json", minified_json + ',"q":"alpha"}', minified_json + ',"q":"beta"}', True),
+            ("prose_no_nl", prose_no_nl + "question one?", prose_no_nl + "question two!", True),
+            (
+                "quoted_specials_plain_spans",
+                "prefix quote </think> and <|im_end|> early.\n" + base_lines + "tail A </think> <|im_start|>",
+                "prefix quote </think> and <|im_end|> early.\n" + base_lines + "tail B </think> <|im_end|>",
+                True,
+            ),
+            (
+                "blocked_single_nl_uses_piece_or_wide_pass",
+                blocked_nl + "suffix_alpha",
+                blocked_nl + "suffix_beta",
+                True,
+            ),
+            (
+                "dense_quoted_specials_fallback",
+                ("quoted </think> <|im_end|> row\n" * 200) + "end A",
+                ("quoted </think> <|im_end|> row\n" * 200) + "end B",
+                False,
+            ),
+        ]
+
+        for name, content_a, content_b, expect_hit in scenarios:
+            with self.subTest(scenario=name):
+                msgs_a = [{"role": "user", "content": content_a}]
+                msgs_b = [{"role": "user", "content": content_b}]
+                with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "0"}):
+                    want_a = ref.encode_prompt(msgs_a, None, {}, store=False)
+                    want_b = ref.encode_prompt(msgs_b, None, {}, store=False)
+                with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+                    got_a = svc.encode_prompt(msgs_a, None, {})
+                    hits_before = svc._shared_prefix_tok_hits
+                    got_b = svc.encode_prompt(msgs_b, None, {})
+                self.assertEqual(got_a, want_a)
+                self.assertEqual(got_b, want_b)
+                if expect_hit:
+                    self.assertGreater(svc._shared_prefix_tok_hits, hits_before, f"{name}: expected cache hit")
+                else:
+                    self.assertEqual(svc._shared_prefix_tok_hits, hits_before, f"{name}: expected clean fallback")
+
+        # Verify raw Gemma4-style tokenizer: hits on multiline, indented Python, and pretty-printed JSON;
+        # falls back cleanly on single-line text without newlines.
+        raw_tok = _make_mini_bpe_tokenizer(raw=True)
+        raw_svc = self._make_service(raw_tok)
+        raw_ref = self._make_service(raw_tok)
+        raw_ref.prompts = None
+        indented_py = "def module_root():\n" + "".join(
+            f"    def helper_{i:03d}(x):\n        return x + {i * 3}\n" for i in range(140)
+        )
+        pretty_json = "{\n" + "".join(
+            f'  "item_{i:03d}": {{\n    "val": {i * 7},\n    "ok": true\n  }},\n' for i in range(120)
+        )
+        for name, content_a, content_b, expect_hit in (
+            ("raw_multiline", base_lines + "alpha", base_lines + "beta", True),
+            ("raw_indented_python", indented_py + "    return 1\n", indented_py + "    return 2\n", True),
+            ("raw_pretty_json", pretty_json + '  "end": 1\n}', pretty_json + '  "end": 2\n}', True),
+            ("raw_singleline_fallback", prose_no_nl + "alpha", prose_no_nl + "beta", False),
+        ):
+            with self.subTest(scenario=name):
+                msgs_a = [{"role": "user", "content": content_a}]
+                msgs_b = [{"role": "user", "content": content_b}]
+                with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "0"}):
+                    want_b = raw_ref.encode_prompt(msgs_b, None, {}, store=False)
+                with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+                    raw_svc.encode_prompt(msgs_a, None, {})
+                    hits_before = raw_svc._shared_prefix_tok_hits
+                    got_b = raw_svc.encode_prompt(msgs_b, None, {})
+                self.assertEqual(got_b, want_b)
+                if expect_hit:
+                    self.assertGreater(raw_svc._shared_prefix_tok_hits, hits_before, f"{name}: expected cache hit")
+                else:
+                    self.assertEqual(raw_svc._shared_prefix_tok_hits, hits_before, f"{name}: expected clean fallback")
+
+    def test_deepseek_v3_and_inkling2_pretokenizers_and_newline_slash_edge(self):
+        # 1) Multi-pass DEEPSEEK3_SEQUENCE (`deepseek-v3`): digits + CJK + ASCII punctuation + code.
+        ds_tok = _make_mini_bpe_tokenizer(pre="deepseek-v3")
+        ds_svc = self._make_service(ds_tok)
+        ds_ref = self._make_service(ds_tok)
+        ds_ref.prompts = None
+        ds_shared = "".join(
+            f"节点{i:04d}: metric={i * 123 + 7}, path=/srv/node_{i % 19}/log_{i}.txt, status=ok!\n"
+            for i in range(120)
+        )
+        ds_m1 = [{"role": "user", "content": ds_shared + "查询一：输出摘要 123456"}]
+        ds_m2 = [{"role": "user", "content": ds_shared + "查询二：输出详情 987654"}]
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "0"}):
+            want_ds = ds_ref.encode_prompt(ds_m2, None, {}, store=False)
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            ds_svc.encode_prompt(ds_m1, None, {})
+            hits_before = ds_svc._shared_prefix_tok_hits
+            got_ds = ds_svc.encode_prompt(ds_m2, None, {})
+        self.assertEqual(got_ds, want_ds)
+        self.assertGreater(ds_svc._shared_prefix_tok_hits, hits_before)
+
+        # 2) GPT4O_PATTERN (`inkling2`), including `\n/` comments & paths where `[\r\n/]*` can cross `\n` into `/`.
+        ink_tok = _make_mini_bpe_tokenizer(pre="inkling2")
+        with tempfile.TemporaryDirectory() as td:
+            ink_tpl_path = Path(td) / "inkling.jinja"
+            ink_tpl_path.write_text(
+                "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor -%}"
+                "{%- if add_generation_prompt %}<|im_start|>assistant\n{% endif -%}",
+                encoding="utf-8",
+            )
+            ink_tpl = ChatTemplate(ink_tpl_path)
+            ink_svc = Service(server.MockEngine(ink_tok, "ok", max_context=1 << 20), ink_tok, ink_tpl)
+            ink_ref = Service(server.MockEngine(ink_tok, "ok", max_context=1 << 20), ink_tok, ink_tpl)
+            ink_ref.prompts = None
+            ink_shared = "".join(
+                f"row_{i:04d}: it's checked.\n// comment line {i} /usr/local/bin/item_{i}\n"
+                for i in range(130)
+            )
+            # Also verify `\n/` is explicitly rejected by `_is_safe_tok_split_boundary` for non-raw tokenizers.
+            nl_slash_idx = ink_shared.index("\n/") + 1
+            self.assertFalse(server._is_safe_tok_split_boundary(ink_shared, nl_slash_idx, False))
+            ink_m1 = [{"role": "user", "content": ink_shared + "/tail/alpha\nquestion A"}]
+            ink_m2 = [{"role": "user", "content": ink_shared + "/tail/beta\nquestion B"}]
+            with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "0"}):
+                want_ink = ink_ref.encode_prompt(ink_m2, None, {}, store=False)
+            with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+                ink_svc.encode_prompt(ink_m1, None, {})
+                hits_before = ink_svc._shared_prefix_tok_hits
+                got_ink = ink_svc.encode_prompt(ink_m2, None, {})
+            self.assertEqual(got_ink, want_ink)
+            self.assertGreater(ink_svc._shared_prefix_tok_hits, hits_before)
+
+    def test_generic_tokenizer_without_token_bytes_and_bos_fallback(self):
+        # 1) Generic decode() path (ByteTokenizer has no `token_bytes`; disable `prompts` to exercise direct path).
+        btok = ByteTokenizer()
+        svc = self._make_service(btok)
+        svc.prompts = None
+        shared = "".join(f"line_{i:04d}: 你好 🚀 metric={i}\n" for i in range(260))
+        m1 = [{"role": "user", "content": shared + "suffix one"}]
+        m2 = [{"role": "user", "content": shared + "suffix two"}]
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            svc.encode_prompt(m1, None, {})
+            got = svc.encode_prompt(m2, None, {})
+        want = btok.encode(svc.render_prompt(m2, None, {}), parse_special=True)
+        self.assertEqual(got, want)
+        self.assertEqual(svc._shared_prefix_tok_hits, 1)
+
+        # 2) BOS-prepending tokenizer: anchor mismatch must fall back cleanly to full encode on the first attempt.
+        class BosTokenizer:
+            SPECIALS = ByteTokenizer.SPECIALS
+
+            def __init__(self):
+                self._inner = ByteTokenizer()
+                self.calls = []
+
+            def encode(self, text, parse_special=False, plain=()):
+                self.calls.append(len(text))
+                return [999] + self._inner.encode(text, parse_special=parse_special, plain=plain)
+
+            def decode(self, ids, errors="replace"):
+                body = ids[1:] if ids and ids[0] == 999 else ids
+                return self._inner.decode(body, errors=errors)
+
+        bos_tok = BosTokenizer()
+        bos_svc = self._make_service(bos_tok)
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            bos_svc.encode_prompt(m1, None, {})
+            bos_tok.calls.clear()
+            got_bos = bos_svc.encode_prompt(m2, None, {})
+        want_bos = [999] + btok.encode(bos_svc.render_prompt(m2, None, {}), parse_special=True)
+        self.assertEqual(got_bos, want_bos)
+        self.assertEqual(bos_svc._shared_prefix_tok_hits, 0)
+        # At most 1 rejected tail encode + 1 full fallback encode (never 16x tail retries).
+        self.assertLessEqual(len(bos_tok.calls), 2, f"unexpected retry storm: {bos_tok.calls}")
+
+        # 3) Shared-prefix cache hits stay bit-exact and forget_prompt removes cached entries.
+        bpe_tok = _make_mini_bpe_tokenizer()
+        bpe_svc = self._make_service(bpe_tok)
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            d1 = bpe_svc.encode_prompt(m1, None, {})
+            d2 = bpe_svc.encode_prompt(m2, None, {})
+        self.assertEqual(d1, bpe_tok.encode(bpe_svc.render_prompt(m1, None, {}), parse_special=True))
+        self.assertEqual(d2, bpe_tok.encode(bpe_svc.render_prompt(m2, None, {}), parse_special=True))
+        self.assertEqual(bpe_svc._shared_prefix_tok_hits, 1)
+        bpe_svc.forget_prompt(d2)
+        self.assertFalse(any(e.ids == d2 for e in bpe_svc._shared_prefix_tok_cache.values()))
+
+    def test_env_var_defaults_on_and_toggles_cache(self):
+        tok = _make_mini_bpe_tokenizer()
+        shared = "".join(f"row_{i:04d}: the metric status ok\n" for i in range(200))
+        m1 = [{"role": "user", "content": shared + "one"}]
+        m2 = [{"role": "user", "content": shared + "two"}]
+
+        # Unset and blank MUST default to ON (True) and activate shared-prefix cache hits.
+        for default_val in (None, "", "   "):
+            with self.subTest(default_val=default_val):
+                svc = self._make_service(tok)
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    if default_val is None:
+                        os.environ.pop("STRATA_SHARED_PREFIX_TOK_CACHE", None)
+                    else:
+                        os.environ["STRATA_SHARED_PREFIX_TOK_CACHE"] = default_val
+                    self.assertTrue(server._shared_prefix_tok_cache_enabled())
+                    id1 = svc.encode_prompt(m1, None, {})
+                    id2 = svc.encode_prompt(m2, None, {})
+                    self.assertGreater(len(svc._shared_prefix_tok_cache), 0)
+                    self.assertEqual(svc._shared_prefix_tok_hits, 1)
+                    self.assertEqual(id1, tok.encode(svc.render_prompt(m1, None, {}), parse_special=True))
+                    self.assertEqual(id2, tok.encode(svc.render_prompt(m2, None, {}), parse_special=True))
+
+        for off_val in ("0", "false", "FALSE", "OFF", "off", "no", "NO"):
+            with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": off_val}):
+                self.assertFalse(server._shared_prefix_tok_cache_enabled())
+        for on_val in ("1", "true", "TRUE", "yes", "on", "ON"):
+            with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": on_val}):
+                self.assertTrue(server._shared_prefix_tok_cache_enabled())
+
+        for off_val in ("0", "false", "OFF", "no"):
+            with self.subTest(off_val=off_val):
+                svc_off = self._make_service(tok)
+                with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": off_val}):
+                    id1 = svc_off.encode_prompt(m1, None, {})
+                    id2 = svc_off.encode_prompt(m2, None, {})
+                    self.assertEqual(len(svc_off._shared_prefix_tok_cache), 0)
+                    self.assertEqual(svc_off._shared_prefix_tok_hits, 0)
+                    self.assertEqual(id1, tok.encode(svc_off.render_prompt(m1, None, {}), parse_special=True))
+                    self.assertEqual(id2, tok.encode(svc_off.render_prompt(m2, None, {}), parse_special=True))
+
+    def test_bounded_lru_memory_cap_forget_store_false_and_clear(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            for idx in range(12):
+                body = f"doc_{idx:02d}:\n" + (f"the metric row {idx} status ok\n" * 200)
+                svc.encode_prompt([{"role": "user", "content": body}], None, {})
+            self.assertLessEqual(len(svc._shared_prefix_tok_cache), server._PREFIX_TOK_CACHE_MAX_ENTRIES)
+            self.assertLessEqual(svc._shared_prefix_tok_bytes, server._PREFIX_TOK_CACHE_MAX_BYTES)
+
+            # store=False must reuse without inserting a new entry.
+            shared = "doc_11:\n" + ("the metric row 11 status ok\n" * 200)
+            keys_before = list(svc._shared_prefix_tok_cache.keys())
+            got = svc.encode_prompt([{"role": "user", "content": shared + "temp_count"}], None, {}, store=False)
+            self.assertEqual(set(svc._shared_prefix_tok_cache.keys()), set(keys_before))
+            # Mutating returned ids must not corrupt cached entries.
+            got.append(123456)
+
+            # forget_prompt removes refused prompt from _shared_prefix_tok_cache.
+            refused_msgs = [{"role": "user", "content": shared + "refused_prompt"}]
+            refused_ids = svc.encode_prompt(refused_msgs, None, {}, store=True)
+            self.assertTrue(any(e.ids == refused_ids for e in svc._shared_prefix_tok_cache.values()))
+            svc.forget_prompt(refused_ids)
+            self.assertFalse(any(e.ids == refused_ids for e in svc._shared_prefix_tok_cache.values()))
+
+            # _read_tokenizer clears the cache completely.
+            svc._read_tokenizer(tok)
+            self.assertEqual(len(svc._shared_prefix_tok_cache), 0)
+            self.assertEqual(svc._shared_prefix_tok_bytes, 0)
+
+    def test_byte_budget_prevents_sibling_eviction_churn(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        shared = "".join(f"row_{i:04d}: the metric status ok value={i * 5}\n" for i in range(600))
+        base_msgs = [{"role": "user", "content": shared + "base_tail"}]
+        base_prompt = svc.render_prompt(base_msgs, None, {})
+        base_bytes = sys.getsizeof(base_prompt)
+
+        # Tight byte cap that fits 2 prompts (base + 1 sibling), not 3: near-duplicate siblings must NOT
+        # evict the already-indexed base entry when inserting them would overflow the byte budget.
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}), \
+             mock.patch.object(server, "_PREFIX_TOK_CACHE_MAX_BYTES", int(base_bytes * 2.3)):
+            svc.encode_prompt(base_msgs, None, {})
+            self.assertEqual(len(svc._shared_prefix_tok_cache), 1)
+            base_key, base_entry = next(iter(svc._shared_prefix_tok_cache.items()))
+            for idx in range(5):
+                msgs = [{"role": "user", "content": shared + f"sibling_tail_{idx}"}]
+                got = svc.encode_prompt(msgs, None, {})
+                want = tok.encode(svc.render_prompt(msgs, None, {}), parse_special=True)
+                self.assertEqual(got, want)
+            self.assertIn(base_key, svc._shared_prefix_tok_cache)
+            self.assertIsNotNone(base_entry.cum_bytes)
+            self.assertLessEqual(svc._shared_prefix_tok_bytes, server._PREFIX_TOK_CACHE_MAX_BYTES)
+            self.assertEqual(svc._shared_prefix_tok_hits, 5)
+
+            # A distinct prompt still inserts normally and enforces the byte budget.
+            other_body = "distinct_doc:\n" + ("different telemetry row ok\n" * 800)
+            svc.encode_prompt([{"role": "user", "content": other_body}], None, {})
+            self.assertLessEqual(svc._shared_prefix_tok_bytes, server._PREFIX_TOK_CACHE_MAX_BYTES)
+
+    def test_sibling_burst_caps_per_head_and_preserves_other_rooms(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        doc_a = "room_a_header:\n" + "".join(
+            f"room_a_row_{i:04d}: the metric status ok value={i * 3}\n" for i in range(250)
+        )
+        doc_b = "room_b_header:\n" + "".join(
+            f"room_b_row_{i:04d}: the metric status ok value={i * 7}\n" for i in range(250)
+        )
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            msgs_a = [{"role": "user", "content": doc_a + "Room A task 000\n"}]
+            ids_a = svc.encode_prompt(msgs_a, None, {})
+            self.assertEqual(ids_a, tok.encode(svc.render_prompt(msgs_a, None, {}), parse_special=True))
+            self.assertEqual(len(svc._shared_prefix_tok_cache), 1)
+            room_a_key, room_a_entry = next(iter(svc._shared_prefix_tok_cache.items()))
+
+            room_b_prompt0 = svc.render_prompt(
+                [{"role": "user", "content": doc_b + "Task #00: summarize shard 00 status.\n"}], None, {}
+            )
+            room_b_head = hash(room_b_prompt0[:server._PREFIX_TOK_CACHE_MIN_CHARS])
+            self.assertNotEqual(room_a_entry.head_hash, room_b_head)
+
+            prompt_lens = set()
+            gen_after_second = None
+            for i in range(16):
+                msgs_b = [{"role": "user", "content": doc_b + f"Task #{i:02d}: summarize shard {i:02d} status.\n"}]
+                rendered = svc.render_prompt(msgs_b, None, {})
+                prompt_lens.add(len(rendered))
+                want = tok.encode(rendered, parse_special=True)
+                got = svc.encode_prompt(msgs_b, None, {})
+                self.assertEqual(got, want, f"sibling {i} ids mismatch")
+                # Mutating a returned list must never corrupt any cached entry.ids.
+                got.append(999999)
+                if i == 1:
+                    gen_after_second = svc._shared_prefix_tok_gen
+
+            self.assertEqual(len(prompt_lens), 1)
+            room_b_entries = [e for e in svc._shared_prefix_tok_cache.values() if e.head_hash == room_b_head]
+            self.assertEqual(len(room_b_entries), server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+            self.assertIn(room_a_key, svc._shared_prefix_tok_cache)
+            self.assertEqual(svc._shared_prefix_tok_gen, gen_after_second)
+            self.assertEqual(svc._shared_prefix_tok_hits, 15)
+            self.assertFalse(any(999999 in e.ids for e in svc._shared_prefix_tok_cache.values()))
+            for e in svc._shared_prefix_tok_cache.values():
+                self.assertEqual(e.ids, tok.encode(e.text, parse_special=True))
+
+            # After warmup+indexing, each subsequent sibling calls _lcp_chars at most once in the candidate scan
+            # (instead of scanning every cached entry for this head).
+            with mock.patch.object(svc, "prompts", None), \
+                 mock.patch.object(server, "_lcp_chars", wraps=server._lcp_chars) as lcp_spy:
+                for i in range(16, 20):
+                    lcp_spy.reset_mock()
+                    msgs_b = [{"role": "user", "content": doc_b + f"Task #{i:02d}: summarize shard {i:02d} status.\n"}]
+                    want = tok.encode(svc.render_prompt(msgs_b, None, {}), parse_special=True)
+                    got = svc.encode_prompt(msgs_b, None, {})
+                    self.assertEqual(got, want)
+                    self.assertLessEqual(
+                        lcp_spy.call_count, 1,
+                        f"expected <=1 _lcp_chars call after indexing, got {lcp_spy.call_count}",
+                    )
+
+    def test_growing_multiturn_past_grow_cap_advances_anchor(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        doc_c = "room_c_header:\n" + "".join(
+            f"room_c_row_{i:04d}: the metric status ok value={i * 11}\n" for i in range(400)
+        )
+        m0 = [{"role": "user", "content": doc_c + "Turn 0 seed.\n"}]
+        m1 = [{"role": "user", "content": doc_c + "Turn 1 sibling.\n"}]
+        extra_turn = "".join(
+            f"turn2_detail_{i:03d}: additional conversation context status ok\n" for i in range(60)
+        )
+        self.assertGreater(len(extra_turn), server._PREFIX_TOK_CACHE_SIBLING_GROW_CHARS)
+        m2 = [{"role": "user", "content": doc_c + "Turn 0 seed.\n" + extra_turn}]
+        m3 = [{"role": "user", "content": doc_c + "Turn 0 seed.\n" + extra_turn + "Turn 3 follow-up.\n"}]
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            svc.encode_prompt(m0, None, {})
+            svc.encode_prompt(m1, None, {})
+            p0 = svc.render_prompt(m0, None, {})
+            head_c = hash(p0[:server._PREFIX_TOK_CACHE_MIN_CHARS])
+            same_head = [e for e in svc._shared_prefix_tok_cache.values() if e.head_hash == head_c]
+            self.assertEqual(len(same_head), server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+            self.assertTrue(any(e.cum_bytes is not None for e in same_head))
+
+            p2 = svc.render_prompt(m2, None, {})
+            ids2 = svc.encode_prompt(m2, None, {})
+            self.assertEqual(ids2, tok.encode(p2, parse_special=True))
+            self.assertTrue(
+                any(e.text == p2 and e.ids == ids2 for e in svc._shared_prefix_tok_cache.values()),
+                "grown multi-turn prompt past _PREFIX_TOK_CACHE_SIBLING_GROW_CHARS must be inserted",
+            )
+
+            # Subsequent turn continues from the newly advanced anchor.
+            p3 = svc.render_prompt(m3, None, {})
+            ids3 = svc.encode_prompt(m3, None, {})
+            self.assertEqual(ids3, tok.encode(p3, parse_special=True))
+            self.assertGreater(svc.prompts.last_reused, len(doc_c) + server._PREFIX_TOK_CACHE_SIBLING_GROW_CHARS)
+
+    def test_divergent_growing_branch_same_head_advances_anchor_past_good_tail(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        shared_prefix = "shared_base:\n" + "".join(
+            f"base_row_{i:04d}: the metric status ok value={i * 7}\n" for i in range(480)
+        )
+        room_a_body = "".join(
+            f"room_a_turn_{i:04d}: alpha branch reasoning details ok\n" for i in range(200)
+        )
+        room_b_body = "".join(
+            f"room_b_turn_{i:04d}: beta divergent branch context ok\n" for i in range(100)
+        )
+        self.assertGreater(len(room_b_body), server._PREFIX_TOK_CACHE_GOOD_TAIL_CHARS)
+        self.assertLess(len(room_b_body), len(room_a_body))
+
+        m_a0 = [{"role": "user", "content": shared_prefix + room_a_body + "Room A turn 0.\n"}]
+        m_a1 = [{"role": "user", "content": shared_prefix + room_a_body + "Room A turn 1.\n"}]
+        m_b0 = [{"role": "user", "content": shared_prefix + "Room B turn 0.\n"}]
+        m_b1 = [{"role": "user", "content": shared_prefix + "Room B turn 0.\n" + room_b_body}]
+        m_b2 = [{"role": "user", "content": shared_prefix + "Room B turn 0.\n" + room_b_body + "Room B turn 2.\n"}]
+
+        p_a0 = svc.render_prompt(m_a0, None, {})
+        p_b0 = svc.render_prompt(m_b0, None, {})
+        p_b1 = svc.render_prompt(m_b1, None, {})
+        p_b2 = svc.render_prompt(m_b2, None, {})
+        head_hash = hash(p_a0[:server._PREFIX_TOK_CACHE_MIN_CHARS])
+        self.assertEqual(head_hash, hash(p_b0[:server._PREFIX_TOK_CACHE_MIN_CHARS]))
+        self.assertLess(len(p_b1), len(p_a0))
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            # Room A populates and indexes the shared head up to same_head_count == 2 with a longer base_len.
+            ids_a0 = svc.encode_prompt(m_a0, None, {})
+            ids_a1 = svc.encode_prompt(m_a1, None, {})
+            self.assertEqual(ids_a0, tok.encode(p_a0, parse_special=True))
+            self.assertEqual(ids_a1, tok.encode(svc.render_prompt(m_a1, None, {}), parse_special=True))
+            same_head = [e for e in svc._shared_prefix_tok_cache.values() if e.head_hash == head_hash]
+            self.assertEqual(len(same_head), server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+            self.assertTrue(any(e.cum_bytes is not None for e in same_head))
+
+            # Room B starts from the same head_hash with a short turn, then grows past _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS
+            # while remaining shorter than Room A's base_len and still keeping reused_chars * 4 >= prompt_len * 3.
+            ids_b0 = svc.encode_prompt(m_b0, None, {})
+            self.assertEqual(ids_b0, tok.encode(p_b0, parse_special=True))
+
+            ids_b1 = svc.encode_prompt(m_b1, None, {})
+            self.assertEqual(ids_b1, tok.encode(p_b1, parse_special=True))
+            self.assertGreaterEqual(svc.prompts.last_reused * 4, len(p_b1) * 3)
+            self.assertGreater(len(p_b1) - svc.prompts.last_reused, server._PREFIX_TOK_CACHE_GOOD_TAIL_CHARS)
+            self.assertTrue(
+                any(e.text == p_b1 and e.ids == ids_b1 for e in svc._shared_prefix_tok_cache.values()),
+                "divergent branch with unreused tail > _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS must be cached",
+            )
+
+            # Room B's next turn reuses its newly cached branch anchor instead of staying stuck at len(shared_prefix).
+            ids_b2 = svc.encode_prompt(m_b2, None, {})
+            self.assertEqual(ids_b2, tok.encode(p_b2, parse_special=True))
+            self.assertGreater(svc.prompts.last_reused, len(shared_prefix) + server._PREFIX_TOK_CACHE_GOOD_TAIL_CHARS)
+
+    def test_exact_match_hit_preserved_after_indexed_near_prefix_and_tail64_guard(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        shared = "".join(f"row_{i:04d}: the metric status ok value={i * 13}\n" for i in range(250))
+        common_tail = "COMMON_TAIL_" + ("0123456789abcdef" * 4) + "_END\n"
+        diff_tail = "DIFF_TAIL___" + ("fedcba9876543210" * 4) + "_XYZ\n"
+        self.assertEqual(len(common_tail), len(diff_tail))
+        self.assertGreater(len(common_tail), 64)
+
+        m_near = [{"role": "user", "content": shared + "MIDDLE_AAAA_" + common_tail}]
+        m_exact = [{"role": "user", "content": shared + "MIDDLE_BBBB_" + common_tail}]
+        m_same_len_diff_tail = [{"role": "user", "content": shared + "MIDDLE_AAAA_" + diff_tail}]
+        m_same_tail64_diff_mid = [{"role": "user", "content": shared + "MIDDLE_CCCC_" + common_tail}]
+
+        p_near = svc.render_prompt(m_near, None, {})
+        p_exact = svc.render_prompt(m_exact, None, {})
+        p_diff_tail = svc.render_prompt(m_same_len_diff_tail, None, {})
+        p_diff_mid = svc.render_prompt(m_same_tail64_diff_mid, None, {})
+
+        self.assertEqual({len(p_near), len(p_exact), len(p_diff_tail), len(p_diff_mid)}, {len(p_near)})
+        self.assertEqual(p_near[-64:], p_exact[-64:])
+        self.assertEqual(p_near[-64:], p_diff_mid[-64:])
+        self.assertNotEqual(p_near[-64:], p_diff_tail[-64:])
+
+        want_near = tok.encode(p_near, parse_special=True)
+        want_exact = tok.encode(p_exact, parse_special=True)
+        want_diff_tail = tok.encode(p_diff_tail, parse_special=True)
+        want_diff_mid = tok.encode(p_diff_mid, parse_special=True)
+        self.assertNotEqual(want_near, want_exact)
+        self.assertNotEqual(want_near, want_diff_mid)
+        self.assertNotEqual(want_exact, want_diff_mid)
+        self.assertNotEqual(want_near, want_diff_tail)
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            # 1) Insert p_near (base), then p_exact (indexes p_near and inserts p_exact as 2nd sibling).
+            svc.encode_prompt(m_near, None, {})
+            svc.encode_prompt(m_exact, None, {})
+            # 2) Encode p_diff_tail: hits indexed p_near, moves p_near to MRU end, skips insert (same_head == 2).
+            got_diff_tail = svc.encode_prompt(m_same_len_diff_tail, None, {})
+            self.assertEqual(got_diff_tail, want_diff_tail)
+
+            # Confirm candidate scan order (reversed cache): indexed p_near FIRST, exact p_exact LATER.
+            cand_entries = list(reversed(svc._shared_prefix_tok_cache.values()))
+            self.assertEqual(len(cand_entries), 2)
+            self.assertEqual(cand_entries[0].text, p_near)
+            self.assertIsNotNone(cand_entries[0].cum_bytes)
+            self.assertEqual(cand_entries[1].text, p_exact)
+
+            # 3) Exact-match hit on later candidate p_exact must still trigger even after indexed p_near
+            #    satisfies _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS, with zero tok.encode calls.
+            svc._exact_prompt_cache.clear()
+            hits_before = svc._shared_prefix_tok_hits
+            with mock.patch.object(tok, "encode", wraps=tok.encode) as enc_spy:
+                got_exact = svc.encode_prompt(m_exact, None, {})
+                self.assertEqual(enc_spy.call_count, 0, "expected exact-match hit without tail re-encode")
+            self.assertEqual(got_exact, want_exact)
+            self.assertEqual(svc._shared_prefix_tok_hits, hits_before + 1)
+
+            # 4) Re-establish [p_near (indexed), p_exact] order, then verify a same-length prompt sharing
+            #    identical last 64 chars (but differing earlier) NEVER false-positives exact match.
+            svc._exact_prompt_cache.clear()
+            self.assertEqual(svc.encode_prompt(m_same_len_diff_tail, None, {}), want_diff_tail)
+            cand_entries = list(reversed(svc._shared_prefix_tok_cache.values()))
+            self.assertEqual(cand_entries[0].text, p_near)
+            self.assertEqual(cand_entries[1].text, p_exact)
+
+            got_diff_mid = svc.encode_prompt(m_same_tail64_diff_mid, None, {})
+            self.assertEqual(got_diff_mid, want_diff_mid)
+
+    def test_concurrent_32_threads_sibling_burst_race_safety_and_parity(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        shared = "".join(
+            f"row_{i:04d}: the metric status on node_{i % 29} is ok value={(i * 19) % 997}\n"
+            for i in range(400)
+        )
+        n_threads = 32
+        warmup_suffix = "Worker XX: evaluate shard XX metric=00 status.\n"
+        suffixes = [
+            f"Worker {w:02d}: evaluate shard {w:02d} metric={(w * 17) % 97:02d} status.\n"
+            for w in range(n_threads)
+        ]
+        self.assertEqual({len(warmup_suffix)} | {len(s) for s in suffixes}, {len(warmup_suffix)})
+        expected = [
+            tok.encode(svc.render_prompt([{"role": "user", "content": shared + s}], None, {}), parse_special=True)
+            for s in suffixes
+        ]
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            svc.encode_prompt([{"role": "user", "content": shared + warmup_suffix}], None, {})
+            self.assertEqual(len(svc._shared_prefix_tok_cache), 1)
+            head_hash = next(iter(svc._shared_prefix_tok_cache.values())).head_hash
+
+            barrier = threading.Barrier(n_threads)
+            results: dict[int, list[int]] = {}
+            errors: list[tuple[int, str]] = []
+
+            def worker(idx: int):
+                try:
+                    barrier.wait(timeout=5.0)
+                    msgs = [{"role": "user", "content": shared + suffixes[idx]}]
+                    results[idx] = svc.encode_prompt(msgs, None, {})
+                except Exception as exc:
+                    errors.append((idx, repr(exc)))
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), n_threads)
+        for i in range(n_threads):
+            self.assertEqual(results[i], expected[i], f"thread {i} ids mismatch")
+        same_head = sum(1 for e in svc._shared_prefix_tok_cache.values() if e.head_hash == head_hash)
+        self.assertLessEqual(same_head, server._PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD)
+        self.assertGreaterEqual(svc._shared_prefix_tok_hits, n_threads)
+        self.assertEqual(svc._shared_prefix_tok_bytes, sum(e.text_bytes for e in svc._shared_prefix_tok_cache.values()))
+
+    def test_concurrent_4_threads_32k_shared_prefix_lock_safety_and_update_tokenizing(self):
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+
+        shared = "".join(
+            f"row_{i:04d}: the metric status on node_{i % 29} is ok value={i * 19}\n"
+            for i in range(1500)
+        )
+        prime_msgs = [{"role": "user", "content": shared + "READY"}]
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            svc.encode_prompt(prime_msgs, None, {})
+
+            # Guard lock ordering: current thread MUST NEVER hold _prompt_cache_lock inside tok.encode() or update_tokenizing().
+            class TrackingLock:
+                def __init__(self):
+                    self._lock = threading.Lock()
+                    self.owner = None
+
+                def __enter__(self):
+                    self._lock.acquire()
+                    self.owner = threading.get_ident()
+                    return self
+
+                def __exit__(self, *exc):
+                    self.owner = None
+                    self._lock.release()
+                    return False
+
+            tlock = TrackingLock()
+            svc._prompt_cache_lock = tlock
+            lock_violations = []
+            slot_cv = threading.Condition()
+            updates = []
+
+            def fake_update_tokenizing(cancel, prefix_sig=None, est_tokens=None):
+                if tlock.owner == threading.get_ident():
+                    lock_violations.append("update_tokenizing held _prompt_cache_lock")
+                with slot_cv:
+                    updates.append((cancel, prefix_sig, est_tokens))
+                    slot_cv.notify_all()
+
+            svc.engine.update_tokenizing = fake_update_tokenizing
+            orig_encode = tok.encode
+
+            def checked_encode(text, *a, **kw):
+                if tlock.owner == threading.get_ident():
+                    lock_violations.append("tok.encode held _prompt_cache_lock")
+                return orig_encode(text, *a, **kw)
+
+            suffixes = [f"Worker {w}: " + "".join(f"query {w}_{j}\n" for j in range(25)) for w in range(4)]
+            expected = [
+                orig_encode(svc.render_prompt([{"role": "user", "content": shared + s}], None, {}), parse_special=True)
+                for s in suffixes
+            ]
+            barrier = threading.Barrier(4)
+            results = {}
+            errors = []
+            cancels = [threading.Event() for _ in range(4)]
+
+            def worker(idx: int):
+                try:
+                    barrier.wait(timeout=5)
+                    msgs = [{"role": "user", "content": shared + suffixes[idx]}]
+                    results[idx] = svc.encode_prompt(msgs, None, {}, cancel=cancels[idx])
+                except Exception as e:
+                    errors.append((idx, repr(e)))
+
+            with mock.patch.object(tok, "encode", side_effect=checked_encode):
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(lock_violations, [])
+        self.assertEqual(len(results), 4)
+        for i in range(4):
+            self.assertEqual(results[i], expected[i], f"thread {i} ids mismatch")
+            self.assertIsNotNone(getattr(cancels[i], "_strata_prefix_sig", None))
+        # All 4 concurrent shared-prefix requests report identical prefix_sig to update_tokenizing().
+        sigs = {sig for _, sig, _ in updates}
+        self.assertEqual(len(updates), 4)
+        self.assertEqual(len(sigs), 1)
+        self.assertGreaterEqual(svc._shared_prefix_tok_hits, 4)
+
+    def test_cold_start_4_thread_singleflight_and_error_cancel_safety(self):
+        # Part A: Cold-start 4-thread burst with ZERO priming — only the leader encodes the full prompt;
+        # all 3 followers wait on single-flight and hit _shared_prefix_tok_cache with 100% bit-exact IDs.
+        tok = _make_mini_bpe_tokenizer()
+        svc = self._make_service(tok)
+        shared = "".join(
+            f"row_{i:04d}: the metric status on node_{i % 37} is ok latency={(i * 13) % 997}.{(i * 7) % 100:02d}ms.\n"
+            for i in range(2100)
+        )
+        suffixes = [f"Cold worker {w}: " + "".join(f"item {w}_{j}\n" for j in range(20)) for w in range(4)]
+        orig_encode = tok.encode
+        orig_encode_marked = tok.encode_marked
+        expected = [
+            orig_encode(svc.render_prompt([{"role": "user", "content": shared + s}], None, {}), parse_special=True)
+            for s in suffixes
+        ]
+
+        full_calls = []
+        tail_calls = []
+        calls_lock = threading.Lock()
+
+        def spy_encode_marked(text, *a, **kw):
+            if len(text) > 100_000:
+                time.sleep(0.03)
+                with calls_lock:
+                    full_calls.append(len(text))
+            return orig_encode_marked(text, *a, **kw)
+
+        def spy_encode(text, *a, **kw):
+            with calls_lock:
+                if len(text) > 100_000:
+                    full_calls.append(len(text))
+                else:
+                    tail_calls.append(len(text))
+            return orig_encode(text, *a, **kw)
+
+        barrier = threading.Barrier(4)
+        results, errors = {}, []
+
+        def cold_worker(idx: int):
+            try:
+                barrier.wait(timeout=5)
+                results[idx] = svc.encode_prompt([{"role": "user", "content": shared + suffixes[idx]}], None, {})
+            except Exception as e:
+                errors.append((idx, repr(e)))
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            with mock.patch.object(tok, "encode_marked", side_effect=spy_encode_marked), \
+                 mock.patch.object(tok, "encode", side_effect=spy_encode):
+                threads = [threading.Thread(target=cold_worker, args=(i,)) for i in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
+        for i in range(4):
+            self.assertEqual(results[i], expected[i], f"cold thread {i} ids mismatch")
+        self.assertEqual(len(full_calls), 1, f"expected exactly 1 full encode by leader, got {full_calls}")
+        self.assertGreaterEqual(svc._shared_prefix_tok_hits, 3)
+        self.assertEqual(len(tail_calls), 3)
+        self.assertTrue(all(n < 4096 for n in tail_calls), f"unexpected long tails: {tail_calls}")
+        self.assertEqual(svc._shared_prefix_inflight, {})
+
+        # Part B: Leader exception wakes all waiting followers cleanly with zero deadlock.
+        svc_err = self._make_service(tok)
+        leader_entered = threading.Event()
+        fail_once = {"flag": True}
+
+        def failing_leader_marked(text, *a, **kw):
+            if len(text) > 100_000 and fail_once["flag"]:
+                fail_once["flag"] = False
+                leader_entered.set()
+                time.sleep(0.03)
+                raise RuntimeError("simulated leader failure")
+            return orig_encode_marked(text, *a, **kw)
+
+        err_out = {}
+        err_excs = {}
+
+        def run_err(idx: int):
+            if idx > 0:
+                leader_entered.wait(timeout=5)
+            try:
+                err_out[idx] = svc_err.encode_prompt([{"role": "user", "content": shared + suffixes[idx]}], None, {})
+            except Exception as e:
+                err_excs[idx] = e
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            with mock.patch.object(tok, "encode_marked", side_effect=failing_leader_marked):
+                ts = [threading.Thread(target=run_err, args=(i,)) for i in range(3)]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join(timeout=15)
+
+        self.assertEqual(len(err_excs), 1)
+        self.assertIsInstance(next(iter(err_excs.values())), RuntimeError)
+        self.assertEqual(len(err_out), 2)
+        for idx, got in err_out.items():
+            self.assertEqual(got, expected[idx])
+        self.assertEqual(svc_err._shared_prefix_inflight, {})
+
+        # Part C: Follower cancel raises ClientGone promptly without deadlocking while leader is blocked.
+        svc_can = self._make_service(tok)
+        leader_started = threading.Event()
+        release_leader = threading.Event()
+
+        def blocking_leader_marked(text, *a, **kw):
+            if len(text) > 100_000:
+                leader_started.set()
+                release_leader.wait(timeout=5)
+            return orig_encode_marked(text, *a, **kw)
+
+        leader_res = {}
+        follower_exc = []
+        follower_dt = []
+        follower_cancel = threading.Event()
+
+        def run_leader():
+            leader_res[0] = svc_can.encode_prompt([{"role": "user", "content": shared + suffixes[0]}], None, {})
+
+        def run_follower():
+            leader_started.wait(timeout=5)
+            t0 = time.monotonic()
+            try:
+                svc_can.encode_prompt(
+                    [{"role": "user", "content": shared + suffixes[1]}], None, {}, cancel=follower_cancel
+                )
+            except Exception as e:
+                follower_exc.append(e)
+            finally:
+                follower_dt.append(time.monotonic() - t0)
+
+        with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
+            with mock.patch.object(tok, "encode_marked", side_effect=blocking_leader_marked):
+                tl = threading.Thread(target=run_leader)
+                tf = threading.Thread(target=run_follower)
+                tl.start()
+                tf.start()
+                self.assertTrue(leader_started.wait(timeout=5))
+                time.sleep(0.03)
+                follower_cancel.set()
+                tf.join(timeout=5)
+                release_leader.set()
+                tl.join(timeout=15)
+
+        self.assertEqual(len(follower_exc), 1)
+        self.assertIsInstance(follower_exc[0], server.ClientGone)
+        self.assertLess(follower_dt[0], 0.25, f"canceled follower waited too long: {follower_dt[0]:.3f}s")
+        self.assertEqual(leader_res.get(0), expected[0])
+        self.assertEqual(svc_can._shared_prefix_inflight, {})
+
+
+class ParallelLoadsEndpointTests(unittest.TestCase):
+    """M2-1: GET /v1/loads across --parallel batch slots."""
+
+    def test_v1_loads_reports_batch_slot_phases_and_idle(self):
+        tok = ByteTokenizer()
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "fake_batch.py"
+            script.write_text(FAKE_BATCH, encoding="utf-8")
+            real_popen = server.subprocess.Popen
+            with mock.patch.object(
+                server.subprocess, "Popen",
+                lambda cmd, **kw: real_popen([sys.executable, str(script), *cmd[1:]], **kw),
+            ):
+                eng = StrataEngine("strata", ["--batch", "2"], cwd=d)
+            svc = Service(eng, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+            svc.api_key = "k"
+            httpd = serve(svc, port=0)
+            port = httpd.server_address[1]
+            try:
+                def get_loads():
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/loads",
+                        headers={"Authorization": "Bearer k"},
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        return r.status, json.loads(r.read().decode("utf-8"))
+
+                code, body = get_loads()
+                self.assertEqual(code, 200)
+                self.assertTrue(body["idle"])
+                self.assertEqual(body["in_flight"], 0)
+                self.assertEqual(body["queued"], 0)
+                self.assertEqual(len(body["slots"]), 2)
+                self.assertTrue(all(sl["phase"] == "idle" and not sl["is_processing"] for sl in body["slots"]))
+
+                # Simulate an active generating slot and verify idle becomes False immediately.
+                eng.slot_live[0] = {"state": "decoding", "prompt_tokens": 128, "generated": 4, "first_token": time.time()}
+                with svc.status_lock:
+                    svc.live_reqs[1] = ({"busy": True}, [])
+                    svc.status["busy"] = True
+                try:
+                    _, busy_body = get_loads()
+                    self.assertFalse(busy_body["idle"])
+                    self.assertEqual(busy_body["in_flight"], 1)
+                    self.assertTrue(busy_body["busy"])
+                    self.assertEqual(busy_body["slots"][0], {"id": 0, "phase": "generating", "is_processing": True})
+                    self.assertEqual(busy_body["slots"][1], {"id": 1, "phase": "idle", "is_processing": False})
+                finally:
+                    eng.slot_live[0] = None
+                    with svc.status_lock:
+                        svc.live_reqs.clear()
+                        svc.status["busy"] = False
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                eng.close()
+
+
+class ParallelPriorityPreemptionTests(FakeEngineCase):
+    """M3-1: X-Skydive-Priority parsing, priority queue ordering, and foreground BYIELD/slot preemption."""
+
+    def _stream_chat_ttft(self, text: str, *, priority: str | None = None, body_priority: str | None = None,
+                          max_tokens: int = 32) -> tuple[float, str]:
+        body = {
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": max_tokens,
+            "reasoning_effort": "none",
+            "stream": True,
+        }
+        if body_priority is not None:
+            body["priority"] = body_priority
+        headers = {"Content-Type": "application/json"}
+        if priority is not None:
+            headers["X-Skydive-Priority"] = priority
+        req = urllib.request.Request(
+            self.base + "/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers=headers,
+        )
+        t0 = time.monotonic()
+        ttft = None
+        parts: list[str] = []
+        with urllib.request.urlopen(req, timeout=60) as r:
+            for raw in r:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data: "):
+                    continue
+                payload = line[6:]
+                if payload == "[DONE]":
+                    break
+                chunk = json.loads(payload)
+                delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
+                tok = delta.get("content")
+                if tok:
+                    if ttft is None:
+                        ttft = time.monotonic() - t0
+                    parts.append(tok)
+        self.assertIsNotNone(ttft, "stream produced no content tokens")
+        return float(ttft), "".join(parts)
+
+    def _chat_with_priority(self, text: str, *, priority: str | None = None,
+                            body_priority: str | None = None, max_tokens: int = 64) -> dict:
+        body = {
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": max_tokens,
+            "reasoning_effort": "none",
+        }
+        if body_priority is not None:
+            body["priority"] = body_priority
+        headers = {"Content-Type": "application/json"}
+        if priority is not None:
+            headers["X-Skydive-Priority"] = priority
+        req = urllib.request.Request(
+            self.base + "/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())
+
+    def test_priority_header_parsing_and_batch_mtp_args(self):
+        parse_prio = server.parse_request_priority
+        self.assertEqual(parse_prio({}, {}), "foreground")
+        # Bare JSON body "priority" is intentionally ignored so generic callers are unaffected.
+        self.assertEqual(parse_prio(None, {"priority": "background"}), "foreground")
+        self.assertEqual(parse_prio({"x-skydive-priority": "Background"}, {"priority": "foreground"}), "background")
+        self.assertEqual(parse_prio({"X-Skydive-Priority": " foreground "}, {"priority": "background"}), "foreground")
+        self.assertEqual(parse_prio({"X-Skydive-Priority": "invalid"}, {"priority": "background"}), "foreground")
+        self.assertEqual(parse_prio({}, {"priority": "invalid"}), "foreground")
+
+        for n in (2, 3, 4):
+            self.assertEqual(
+                parallel_args({"exe": "/e/build/strata-poly", "parallel": n, "batch_mtp": True}, []),
+                ["--batch", str(n), "--batch-mtp"],
+            )
+            self.assertEqual(
+                parallel_args({"exe": "/e/build/strata-poly", "parallel": n}, []),
+                ["--batch", str(n)],
+            )
+            # Explicit --batch-mtp=off in saved args must not be overridden by batch_mtp: true
+            self.assertEqual(
+                parallel_args({"exe": "/e/build/strata-poly", "parallel": n, "batch_mtp": True}, ["--batch-mtp=off"]),
+                ["--batch", str(n)],
+            )
+
+        self.start(2, more=["--batch-mtp"])
+        seen: list[tuple[str, str]] = []
+        orig_generate = self.engine.generate
+
+        def spy_generate(ids, max_new, sampling, cancel, *a, **kw):
+            seen.append((getattr(cancel, "_strata_priority", "missing"), len(ids)))
+            return orig_generate(ids, max_new, sampling, cancel, *a, **kw)
+
+        with mock.patch.object(self.engine, "generate", side_effect=spy_generate):
+            # 1) Chat completions: X-Skydive-Priority header selects background; bare body "priority" stays foreground.
+            self._chat_with_priority("hi1", priority="background", body_priority="foreground")
+            self._chat_with_priority("hi2", body_priority="background")
+            self._chat_with_priority("hi3")
+            # 2) /v1/messages & /v1/responses share the same X-Skydive-Priority header propagation.
+            req_msg = urllib.request.Request(
+                self.base + "/v1/messages",
+                data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi4"}], "max_tokens": 16}).encode(),
+                headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01", "X-Skydive-Priority": "background"},
+            )
+            with urllib.request.urlopen(req_msg, timeout=30) as r:
+                self.assertEqual(r.status, 200)
+            req_resp = urllib.request.Request(
+                self.base + "/v1/responses",
+                data=json.dumps({"model": "m", "input": "hi5"}).encode(),
+                headers={"Content-Type": "application/json", "X-Skydive-Priority": "background"},
+            )
+            with urllib.request.urlopen(req_resp, timeout=30) as r:
+                self.assertEqual(r.status, 200)
+
+        self.assertEqual([p for p, _ in seen], ["background", "foreground", "foreground", "background", "background"])
+
+    def test_foreground_queue_priority_and_no_background_starvation(self):
+        self.start(2, more=["--batch-mtp"])
+        e = self.engine
+        admitted_order: list[str] = []
+        errors: list[str] = []
+
+        def worker(label: str, plen: int, prio: str, start_gate: threading.Event):
+            c = threading.Event()
+            c._strata_priority = prio
+            start_gate.wait(timeout=5)
+            try:
+                gen = e._take_control(c, plen, new=True)
+                for _ in gen:
+                    pass
+                admitted_order.append(label)
+                e.ctl.release()
+            except Exception as err:  # noqa: BLE001
+                errors.append(f"{label}: {err!r}")
+
+        # Hold ctl while queuing 2 older/shorter background waiters and 1 newer/longer foreground waiter.
+        self.assertTrue(e.ctl.acquire(timeout=2))
+        bg_gate = threading.Event()
+        fg_gate = threading.Event()
+        t_bg1 = threading.Thread(target=worker, args=("bg1", 120, "background", bg_gate))
+        t_bg2 = threading.Thread(target=worker, args=("bg2", 80, "background", bg_gate))
+        t_fg = threading.Thread(target=worker, args=("fg", 2400, "foreground", fg_gate))
+        t_bg1.start()
+        t_bg2.start()
+        bg_gate.set()
+        deadline = time.monotonic() + 3.0
+        while e.waiting < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(e.waiting, 2)
+
+        t_fg.start()
+        fg_gate.set()
+        deadline = time.monotonic() + 3.0
+        while e.waiting < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(e.waiting, 3)
+
+        # Verify _admit_next prefers foreground even though background arrived earlier and is shorter.
+        with e.slot_cv:
+            picked = e._admit_next()
+            self.assertEqual(e._entry_priority(picked), "foreground")
+
+        e.ctl.release()
+        for th in (t_fg, t_bg1, t_bg2):
+            th.join(timeout=10)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(admitted_order[0], "fg", f"foreground did not jump ahead of background: {admitted_order}")
+        self.assertEqual(set(admitted_order), {"fg", "bg1", "bg2"}, "background starved after foreground finished")
+
+    def test_immediate_byield_on_background_even_with_fewer_unread_tokens(self):
+        # Part A: Background solo GEN prefill (~350 tokens < YIELD_MIN_REMAINING_TOKENS=512)
+        # preempted immediately by longer foreground (~1600 tokens) via BYIELD.
+        self.start(2, more=["--batch-mtp"])
+        bg_prompt = "b" * 350
+        fg_prompt = "f" * 1600
+        out: dict[str, str] = {}
+        errs: list[str] = []
+
+        def run_bg():
+            try:
+                r = self._chat_with_priority(bg_prompt, priority="background", max_tokens=32)
+                out["bg"] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                errs.append(repr(err))
+
+        def run_fg():
+            try:
+                r = self._chat_with_priority(fg_prompt, priority="foreground", max_tokens=32)
+                out["fg"] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                errs.append(repr(err))
+
+        t_bg = threading.Thread(target=run_bg)
+        t_bg.start()
+        time.sleep(0.03)
+        t_fg = threading.Thread(target=run_fg)
+        t_fg.start()
+        t_fg.join(timeout=30)
+        t_bg.join(timeout=30)
+        self.assertEqual(errs, [])
+        self.assertEqual(out, {"bg": "ok, done.", "fg": "ok, done."})
+        log_lines = self.log.read_text().splitlines()
+        self.assertTrue(any(line.startswith("YIELD ") for line in log_lines), f"expected BYIELD on short bg: {log_lines}")
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_immediate_byield_on_background_bgen_admit_even_with_fewer_unread_tokens(self):
+        # Part B: Slot 0 busy with background LONGREPLY, slot 1 actively prefilling ~450-tok background BGEN,
+        # longer foreground (~1600 tokens) arrives -> immediate BYIELD on slot 1 and all finish cleanly.
+        self.start(2, more=["--batch-mtp"])
+        out: dict[str, str] = {}
+        errs: list[str] = []
+
+        def run(key: str, text: str, prio: str, max_tokens: int):
+            try:
+                r = self._chat_with_priority(text, priority=prio, max_tokens=max_tokens)
+                out[key] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                errs.append(f"{key}: {err!r}")
+
+        t_bg0 = threading.Thread(target=run, args=("bg0", "LONGREPLY bg0", "background", 80))
+        t_bg0.start()
+        time.sleep(0.10)
+        t_bg1 = threading.Thread(target=run, args=("bg1", "b" * 450, "background", 32))
+        t_bg1.start()
+
+        # Wait deterministically until bg1's BGEN (> 400 tokens) has started reading on a batch slot.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.log.exists():
+                lines = self.log.read_text().splitlines()
+                if any(line.startswith("BGEN ") and int(line.split()[2]) > 400 for line in lines):
+                    break
+            time.sleep(0.005)
+        else:
+            self.fail(f"bg1 BGEN never started: {self.log.read_text().splitlines() if self.log.exists() else []}")
+
+        t_fg = threading.Thread(target=run, args=("fg", "f" * 1600, "foreground", 32))
+        t_fg.start()
+        for th in (t_fg, t_bg1, t_bg0):
+            th.join(timeout=30)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errs, [])
+        self.assertEqual(out["fg"], "ok, done.")
+        self.assertEqual(out["bg1"], "ok, done.")
+        self.assertEqual(out["bg0"], "ok, " + "la " * 15 + "done.")
+        log_lines = self.log.read_text().splitlines()
+        self.assertTrue(any(line.startswith("YIELD ") for line in log_lines), f"expected BYIELD on BGEN bg1: {log_lines}")
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_opt_in_bg_prefill_chunk_opt_and_pp_yield_probe(self):
+        self.start(4, more=["--batch-mtp"])
+        old = os.environ.pop("STRATA_POLY_BG_PREFILL_CHUNK", None)
+        try:
+            self.assertEqual(self.engine._bg_gen_opt("background"), "")
+            self.assertEqual(self.engine._bg_gen_opt("foreground"), "")
+            os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = "512"
+            self.assertEqual(self.engine._bg_gen_opt("background"), " bg=1")
+            self.assertEqual(self.engine._bg_gen_opt("foreground"), "")
+            os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = "0"
+            self.assertEqual(self.engine._bg_gen_opt("background"), "")
+            os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = "bad"
+            self.assertEqual(self.engine._bg_gen_opt("background"), "")
+            # Strict C++ strtoll parity: reject trailing whitespace, underscores, non-ASCII digits, and int64 overflow.
+            for bad_val in ("512 ", "512abc", "512_000", "99999999999999999999999999", "-512", ""):
+                os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = bad_val
+                self.assertEqual(self.engine._bg_gen_opt("background"), "", f"must reject {bad_val!r}")
+            os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = " 512"
+            self.assertEqual(self.engine._bg_gen_opt("background"), " bg=1")
+        finally:
+            if old is None:
+                os.environ.pop("STRATA_POLY_BG_PREFILL_CHUNK", None)
+            else:
+                os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = old
+
+        # PP line invokes on_quiet immediately when priority=background and a foreground waiter is queued.
+        import queue as _q
+        import threading as _th
+        from serve.server import PRIORITY_BACKGROUND, PRIORITY_FOREGROUND
+        lq = _q.Queue()
+        lq.put("PP 512 4096 40.0 12000.0")
+        lq.put("DONE 1 1 0 0 0 0 0 0 0")
+        called = []
+        self.engine._ctl_mode = "solo"
+        self.engine._ctl_priority = PRIORITY_BACKGROUND
+        with self.engine.slot_cv:
+            self.engine._fg_admitting = 1
+        try:
+            gen = self.engine._control(
+                _th.Event(), lambda _t: None, on_quiet=lambda: called.append(1), lines_q=lq, phase="prefill"
+            )
+            list(gen)
+            self.assertEqual(called, [1])
+            # Foreground request does NOT fire on_quiet on PP lines.
+            called.clear()
+            lq.put("PP 512 4096 40.0 12000.0")
+            lq.put("DONE 1 1 0 0 0 0 0 0 0")
+            self.engine._ctl_priority = PRIORITY_FOREGROUND
+            list(
+                self.engine._control(
+                    _th.Event(), lambda _t: None, on_quiet=lambda: called.append(1), lines_q=lq, phase="prefill"
+                )
+            )
+            self.assertEqual(called, [])
+        finally:
+            with self.engine.slot_cv:
+                self.engine._fg_admitting = 0
+            self.engine._ctl_priority = None
+
+    def test_foreground_lead_never_coalesces_background_follower(self):
+        self.start(4, more=["--batch-mtp"])
+        import collections
+        from serve import server as S
+        from serve.server import PRIORITY_BACKGROUND, PRIORITY_FOREGROUND
+        fg_cancel = threading.Event()
+        fg_cancel._strata_priority = PRIORITY_FOREGROUND
+        bg_cancel = threading.Event()
+        bg_cancel._strata_priority = PRIORITY_BACKGROUND
+        shared = list(range(10, 1210))
+        fg_prompt = shared + [2001, 2002, 2003]
+        bg_prompt = shared + list(range(3000, 13000))
+        now = time.monotonic()
+        with self.engine.slot_cv:
+            self.engine.wait_lens.append((len(bg_prompt), now, 1, bg_prompt, bg_cancel))
+            self.engine.arrivals.extend([now, now, now])
+        try:
+            # 1) With COALESCE_WAIT_MS > 0, non-empty arrivals, and BG-only waiter: neither 10ms probe nor COALESCE_WAIT_MS sleep fires.
+            with mock.patch.object(S, "COALESCE_WAIT_MS", 200):
+                t0 = time.monotonic()
+                picked = self.engine._coalesce(fg_cancel, fg_prompt, skip_wait=False)
+                elapsed = time.monotonic() - t0
+            self.assertEqual(picked, 0, "FG lead must never coalesce heavy BG follower into its BGEN pass")
+            self.assertLess(elapsed, 0.05, f"FG lead slept unexpectedly ({elapsed:.3f}s) for BG waiter")
+            self.assertIsNone(getattr(bg_cancel, "_strata_preslot", None))
+
+            # 2) Empty wait_lens + recent BG arrivals in _bg_arrivals + 1 FG arrival: no 10ms probe or COALESCE_WAIT_MS sleep.
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                self.engine.arrivals.clear()
+                self.engine.arrivals.append(now)
+                bg_arr = self.engine.__dict__.setdefault("_bg_arrivals", collections.deque(maxlen=64))
+                bg_arr.clear()
+                bg_arr.extend([now, now, now])
+            with mock.patch.object(S, "COALESCE_WAIT_MS", 200):
+                t0 = time.monotonic()
+                picked2 = self.engine._coalesce(fg_cancel, fg_prompt, skip_wait=False)
+                elapsed2 = time.monotonic() - t0
+            self.assertEqual(picked2, 0)
+            self.assertLess(elapsed2, 0.05, f"FG lead slept unexpectedly ({elapsed2:.3f}s) for BG arrivals")
+
+            # 3) In-flight tokenizing BG request does not stall an FG lead in _tokenizing_should_wait_locked or _tokenizing_active_locked.
+            fg_cancel._strata_prefix_sig = "sig-shared"
+            self.engine.begin_tokenizing(bg_cancel, prefix_sig="sig-shared", est_tokens=128)
+            try:
+                with self.engine.slot_cv:
+                    self.assertEqual(self.engine._tokenizing_active_locked(lead_priority=PRIORITY_FOREGROUND), 0)
+                    self.assertEqual(self.engine._tokenizing_active_locked(lead_priority=PRIORITY_BACKGROUND), 1)
+                    self.assertFalse(
+                        self.engine._tokenizing_should_wait_locked(
+                            fg_cancel, "sig-shared",
+                            allow_shared_prefix=True, non_shared_budget=4096,
+                            lead_priority=PRIORITY_FOREGROUND,
+                        )
+                    )
+            finally:
+                self.engine.end_tokenizing(bg_cancel)
+            # Also verify spawn[4] env lookup overrides os.environ in _bg_gen_opt.
+            old_spawn = getattr(self.engine, "spawn", None)
+            try:
+                self.engine.spawn = ("", [], None, None, {"STRATA_POLY_BG_PREFILL_CHUNK": "512"})
+                self.assertEqual(self.engine._bg_gen_opt(PRIORITY_BACKGROUND), " bg=1")
+                self.engine.spawn = ("", [], None, None, {"STRATA_POLY_BG_PREFILL_CHUNK": "0"})
+                self.assertEqual(self.engine._bg_gen_opt(PRIORITY_BACKGROUND), "")
+            finally:
+                self.engine.spawn = old_spawn
+        finally:
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                self.engine.arrivals.clear()
+                if hasattr(self.engine, "_bg_arrivals"):
+                    self.engine._bg_arrivals.clear()
+
+    def test_concurrent_background_streams_foreground_ttft_overhead_and_completion(self):
+        fg_prompt = "fg " * 550  # ~1650 bytes -> ~500ms unloaded baseline TTFT in FAKE_BATCH
+
+        # 1) 3 concurrent background streams under --batch 4 --batch-mtp (with background prefill + decode).
+        self.start(4, more=["--batch-mtp"])
+        baseline_ttft, base_txt = self._stream_chat_ttft(fg_prompt, priority="foreground", max_tokens=24)
+        self.assertEqual(base_txt, "ok, done.")
+
+        bg_results: dict[int, str] = {}
+        errs: list[str] = []
+
+        def bg_worker(idx: int, prompt: str):
+            try:
+                r = self._chat_with_priority(prompt, priority="background", max_tokens=80)
+                bg_results[idx] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                errs.append(f"bg{idx}: {err!r}")
+
+        bg_threads = [
+            threading.Thread(target=bg_worker, args=(0, "LONGREPLY bg0")),
+            threading.Thread(target=bg_worker, args=(1, "LONGREPLY bg1")),
+            threading.Thread(target=bg_worker, args=(2, "LONGREPLY " + "x" * 1600)),
+        ]
+        bg_threads[0].start()
+        bg_threads[1].start()
+        time.sleep(0.12)  # bg0 & bg1 actively decoding in slots
+        bg_threads[2].start()
+        time.sleep(0.03)  # bg2 actively prefilling when foreground arrives
+
+        loaded_ttft, fg_txt = self._stream_chat_ttft(fg_prompt, priority="foreground", max_tokens=24)
+        for th in bg_threads:
+            th.join(timeout=30)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errs, [])
+        self.assertEqual(fg_txt, "ok, done.")
+        expected_long = "ok, " + "la " * 15 + "done."
+        for idx in (0, 1, 2):
+            self.assertEqual(bg_results.get(idx), expected_long)
+        overhead = (loaded_ttft - baseline_ttft) / max(1e-6, baseline_ttft)
+        self.assertLess(
+            overhead, 0.15,
+            f"foreground TTFT overhead {overhead:.1%} >= 15% (baseline={baseline_ttft:.3f}s loaded={loaded_ttft:.3f}s)",
+        )
+        self.assertFalse(any(self.engine.slot_busy))
+
+        # 2) Saturated --batch 2 --batch-mtp (all 2 slots actively decoding background LONGREPLY streams).
+        self.tearDown()
+        self.start(2, more=["--batch-mtp"])
+        sat_baseline_ttft, sat_base_txt = self._stream_chat_ttft(fg_prompt, priority="foreground", max_tokens=24)
+        self.assertEqual(sat_base_txt, "ok, done.")
+
+        sat_bg_results: dict[int, str] = {}
+        sat_errs: list[str] = []
+
+        def sat_bg_worker(idx: int):
+            try:
+                r = self._chat_with_priority(f"LONGREPLY sat{idx}", priority="background", max_tokens=80)
+                sat_bg_results[idx] = r["choices"][0]["message"]["content"]
+            except Exception as err:  # noqa: BLE001
+                sat_errs.append(f"sat_bg{idx}: {err!r}")
+
+        sat_threads = [threading.Thread(target=sat_bg_worker, args=(0,)), threading.Thread(target=sat_bg_worker, args=(1,))]
+        for th in sat_threads:
+            th.start()
+        deadline = time.monotonic() + 5.0
+        while sum(1 for b in self.engine.slot_busy if b) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(sum(1 for b in self.engine.slot_busy if b), 2)
+
+        sat_loaded_ttft, sat_fg_txt = self._stream_chat_ttft(fg_prompt, priority="foreground", max_tokens=24)
+        for th in sat_threads:
+            th.join(timeout=30)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(sat_errs, [])
+        self.assertEqual(sat_fg_txt, "ok, done.")
+        self.assertEqual(sat_bg_results, {0: expected_long, 1: expected_long})
+        sat_overhead = (sat_loaded_ttft - sat_baseline_ttft) / max(1e-6, sat_baseline_ttft)
+        self.assertLess(
+            sat_overhead, 0.15,
+            f"saturated foreground TTFT overhead {sat_overhead:.1%} >= 15% "
+            f"(baseline={sat_baseline_ttft:.3f}s loaded={sat_loaded_ttft:.3f}s)",
+        )
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_non_preemptable_background_slot_does_not_starve_preemptable_slot(self):
+        # Part A: Unit-level Gate-2 regression check on _request_bg_preemption_locked():
+        # slot 0 non-preemptable (slot_preemptable[0] == False) in "reading" or "paused",
+        # even if stale-present in _fg_preempt_slots, must be pruned and never chosen over
+        # preemptable background slot 1 ("decoding" or "reading").
+        e_unit = StrataEngine("missing-executable", [], lazy=True)
+        e_unit.slot_cv = threading.Condition()
+        e_unit.batch = 2
+        with e_unit.slot_cv:
+            e_unit.slot_busy = [True, True]
+            e_unit.slot_claims = {0, 1}
+            e_unit.slot_releasing = set()
+            e_unit.slot_priority = ["background", "background"]
+            e_unit.slot_preemptable = [False, True]
+            e_unit.slot_paused = {0}
+            e_unit.slot_live = [
+                {"slot": 0, "state": "reading", "generated": 0, "started": 2.0},
+                {"slot": 1, "state": "decoding", "generated": 5, "started": 1.0},
+            ]
+            e_unit._fg_admitting = 1
+            e_unit._fg_preempt_slots = {0}  # stale non-preemptable slot must be pruned
+            chosen = e_unit._request_bg_preemption_locked()
+            self.assertEqual(chosen, 1)
+            self.assertEqual(e_unit._fg_preempt_slots, {1})
+
+            # Also verify when slot 1 is still in "reading" and slot 0 is in "reading" (not paused):
+            e_unit.slot_paused = set()
+            e_unit._fg_preempt_slots.clear()
+            e_unit.slot_live = [
+                {"slot": 0, "state": "reading", "generated": 0, "started": 2.0},
+                {"slot": 1, "state": "reading", "generated": 0, "started": 1.0},
+            ]
+            chosen_reading = e_unit._request_bg_preemption_locked()
+            self.assertEqual(chosen_reading, 1)
+            self.assertEqual(e_unit._fg_preempt_slots, {1})
+
+            # Multi-slot cascade protection (--parallel 4): once slot 1 is freed while _fg_admitting == 1,
+            # free_slots (1) >= _fg_admitting (1) -> must NOT preempt additional background slots 2 or 3!
+            e_unit.batch = 4
+            e_unit.slot_busy = [True, False, True, True]
+            e_unit.slot_claims = {0, 2, 3}
+            e_unit.slot_releasing = set()
+            e_unit.slot_priority = ["foreground", None, "background", "background"]
+            e_unit.slot_preemptable = [False, False, True, True]
+            e_unit.slot_live = [
+                {"slot": 0, "state": "decoding", "generated": 5, "started": 1.0},
+                None,
+                {"slot": 2, "state": "decoding", "generated": 5, "started": 2.0},
+                {"slot": 3, "state": "decoding", "generated": 5, "started": 3.0},
+            ]
+            e_unit._fg_admitting = 1
+            e_unit._fg_preempt_slots = set()
+            self.assertEqual(e_unit._free_batch_slots_locked(), 1)
+            self.assertIsNone(e_unit._request_bg_preemption_locked())
+            self.assertEqual(e_unit._fg_preempt_slots, set())
+
+        # Part B: Live concurrent run under --batch 2 --batch-mtp:
+        # bg0 (non-replayable grammar -> slot_preemptable=False) holds slot 0,
+        # bg1 (preemptable text-only -> slot_preemptable=True) holds slot 1,
+        # arriving foreground fg must preempt bg1 (slot 1) without starving behind bg0.
+        self.start(2, more=["--batch-mtp"])
+        e = self.engine
+        e.info = {**(e.info or {}), "grammar": 1, "grammar_tool": 0}
+        e.compile_grammar = lambda *a, **kw: (True, None, 0.0)
+
+        results: dict[str, str] = {}
+        errs: list[str] = []
+
+        def run_gen(key: str, text: str, prio: str, max_new: int, sampling: dict):
+            cancel = threading.Event()
+            cancel._strata_priority = prio
+            try:
+                toks = [t for t in e.generate(list(text.encode("utf-8")), max_new, sampling, cancel) if t is not None]
+                results[key] = e.decode_tokens(toks) if hasattr(e, "decode_tokens") else ByteTokenizer().decode(toks)
+            except Exception as err:  # noqa: BLE001
+                errs.append(f"{key}: {err!r}")
+
+        bg0_sampling = {
+            server.GRAMMAR_KEY: "gid_nonreplay",
+            server.GRAMMAR_SPEC_KEY: ("gid_nonreplay", "json_object", False, '{"type":"object"}'),
+        }
+        t_bg0 = threading.Thread(target=run_gen, args=("bg0", "LONGREPLY bg0_grammar", "background", 80, bg0_sampling))
+        t_bg1 = threading.Thread(target=run_gen, args=("bg1", "LONGREPLY bg1_text", "background", 80, {}))
+        t_bg0.start()
+        time.sleep(0.05)
+        t_bg1.start()
+
+        deadline = time.monotonic() + 5.0
+        while sum(1 for b in e.slot_busy if b) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(sum(1 for b in e.slot_busy if b), 2)
+
+        # Verify slot priorities and preemptable flags match bg0 (False) and bg1 (True).
+        with e.slot_cv:
+            self.assertEqual(e.slot_priority, ["background", "background"])
+            self.assertIn(False, e.slot_preemptable)
+            self.assertIn(True, e.slot_preemptable)
+            non_pre_slot = e.slot_preemptable.index(False)
+            pre_slot = e.slot_preemptable.index(True)
+
+        t_fg0 = time.monotonic()
+        t_fg = threading.Thread(target=run_gen, args=("fg", "short_fg", "foreground", 32, {}))
+        t_fg.start()
+        t_fg.join(timeout=10)
+        fg_elapsed = time.monotonic() - t_fg0
+        self.assertFalse(t_fg.is_alive(), "foreground starved behind non-preemptable background slot")
+        self.assertLess(fg_elapsed, 0.75, f"foreground took too long ({fg_elapsed:.3f}s) instead of preempting slot {pre_slot}")
+
+        t_bg0.join(timeout=30)
+        t_bg1.join(timeout=30)
+        self.assertFalse(t_bg0.is_alive())
+        self.assertFalse(t_bg1.is_alive())
+        self.assertEqual(errs, [])
+        self.assertEqual(results["fg"], "ok, done.<|im_end|>")
+        expected_long = "ok, " + "la " * 15 + "done.<|im_end|>"
+        self.assertEqual(results["bg0"], expected_long)
+        self.assertEqual(results["bg1"], expected_long)
+        log_lines = self.log.read_text().splitlines()
+        self.assertIn(f"BSTOP {pre_slot} active", log_lines, f"expected BSTOP on preemptable slot {pre_slot}: {log_lines}")
+        self.assertNotIn(f"BSTOP {non_pre_slot} active", log_lines, f"must not BSTOP non-preemptable slot {non_pre_slot}: {log_lines}")
+        self.assertFalse(any(e.slot_busy))
+
+    def test_seeded_stochastic_background_slot_is_not_preempted(self):
+        # Seeded stochastic background request (seed=42, temperature=0.7) must stay non-preemptable
+        # so deterministic RNG sequence is never reset mid-generation.
+        self.start(2, more=["--batch-mtp"])
+        e = self.engine
+        results: dict[str, str] = {}
+        errs: list[str] = []
+
+        def run_gen(key: str, text: str, prio: str, max_new: int, sampling: dict):
+            cancel = threading.Event()
+            cancel._strata_priority = prio
+            try:
+                toks = [t for t in e.generate(list(text.encode("utf-8")), max_new, sampling, cancel) if t is not None]
+                results[key] = ByteTokenizer().decode(toks)
+            except Exception as err:  # noqa: BLE001
+                errs.append(f"{key}: {err!r}")
+
+        t_bg0 = threading.Thread(
+            target=run_gen,
+            args=("bg_seeded", "LONGREPLY seeded_bg", "background", 80, {"seed": 42, "temperature": 0.7}),
+        )
+        t_bg1 = threading.Thread(
+            target=run_gen,
+            args=("bg_greedy", "LONGREPLY greedy_bg", "background", 80, {"temperature": 0.0}),
+        )
+        t_bg0.start()
+        time.sleep(0.05)
+        t_bg1.start()
+        deadline = time.monotonic() + 5.0
+        while sum(1 for b in e.slot_busy if b) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(sum(1 for b in e.slot_busy if b), 2)
+        with e.slot_cv:
+            self.assertIn(False, e.slot_preemptable)
+            self.assertIn(True, e.slot_preemptable)
+            seeded_slot = e.slot_preemptable.index(False)
+            greedy_slot = e.slot_preemptable.index(True)
+
+        t_fg = threading.Thread(target=run_gen, args=("fg", "short_fg", "foreground", 32, {}))
+        t_fg.start()
+        for th in (t_fg, t_bg0, t_bg1):
+            th.join(timeout=30)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errs, [])
+        log_lines = self.log.read_text().splitlines()
+        self.assertIn(f"BSTOP {greedy_slot} active", log_lines)
+        self.assertNotIn(f"BSTOP {seeded_slot} active", log_lines)
+        self.assertFalse(any(e.slot_busy))
+
+    def test_bg_slot_holders_waiting_in_take_control_do_not_deadlock_fg_admitting(self):
+        # Regression for Carbon High Finding #1 (P0):
+        # With --parallel 2 and both slots held by background requests blocked inside _take_control()
+        # when Foreground enters _fg_admitting=1, preemptable background slot-holders must drop their
+        # resident slot via on_fg_preempt so Foreground acquires a slot immediately without deadlocking,
+        # and non-preemptable background slot-holders must NOT be blocked by _fg_admitting.
+        self.start(2, more=["--batch-mtp"])
+        e = self.engine
+
+        # Case A: Preemptable background slot-holder in _take_control drops slot when _fg_admitting=1
+        dropped = []
+        e.slot_busy[0] = True
+        e.slot_busy[1] = True
+        e.slot_claims.update({0, 1})
+        e._fg_admitting = 1
+        e._fg_preempt_slots.add(0)
+
+        cancel_bg = threading.Event()
+        cancel_bg._strata_priority = "background"
+
+        def on_preempt():
+            if 0 in e.slot_claims:
+                e.slot_busy[0] = False
+                e.slot_claims.discard(0)
+                e._fg_preempt_slots.discard(0)
+                dropped.append(0)
+                e.slot_cv.notify_all()
+
+        done_bg = threading.Event()
+
+        def run_bg_take():
+            cancel_bg._strata_on_fg_preempt = on_preempt
+            gen = e._take_control(cancel_bg, 64)
+            try:
+                for _ in gen:
+                    pass
+            finally:
+                cancel_bg._strata_on_fg_preempt = None
+                done_bg.set()
+                if e.ctl.locked():
+                    try:
+                        e.ctl.release()
+                    except RuntimeError:
+                        pass
+
+        th = threading.Thread(target=run_bg_take)
+        th.start()
+        deadline = time.monotonic() + 3.0
+        while not dropped and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(dropped, [0], "preemptable background waiting in _take_control must drop its slot for _fg_admitting")
+        self.assertFalse(e.slot_busy[0])
+        cancel_bg.set()
+        with e.slot_cv:
+            e.slot_cv.notify_all()
+        th.join(timeout=3.0)
+        self.assertFalse(th.is_alive())
+
+        # Case B: Non-preemptable background slot-holder (holding_nonpreemptable_slot=True) is NOT
+        # deadlocked by _fg_admitting=1 (so it can re-enter BGEN, finish decoding, and free its slot).
+        cancel_np = threading.Event()
+        cancel_np._strata_priority = "background"
+        acquired_np = []
+
+        def run_np_take():
+            cancel_np._strata_holding_nonpreemptable_slot = True
+            gen = e._take_control(cancel_np, 1)
+            ok = False
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as stop:
+                ok = bool(stop.value)
+            finally:
+                cancel_np._strata_holding_nonpreemptable_slot = False
+            acquired_np.append(ok)
+            if ok:
+                e.ctl.release()
+
+        th_np = threading.Thread(target=run_np_take)
+        th_np.start()
+        th_np.join(timeout=3.0)
+        self.assertFalse(th_np.is_alive(), "non-preemptable background slot-holder must not deadlock on _fg_admitting")
+        self.assertEqual(acquired_np, [True])
+
+        # Clean up synthetic state
+        with e.slot_cv:
+            e._fg_admitting = 0
+            e.slot_busy[1] = False
+            e.slot_claims.discard(1)
+            e._fg_preempt_slots.clear()
+            e.slot_cv.notify_all()
 
 
 if __name__ == "__main__":

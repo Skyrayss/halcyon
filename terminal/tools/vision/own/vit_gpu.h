@@ -12,6 +12,7 @@
 #include "vit_geometry.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,6 +33,9 @@ inline bool vit_gpu_is_gfx1151(const std::string& gfx) { return gfx.rfind("gfx11
 // The largest attention head size the GPU attention kernels handle (the Qwen3.8 and Qwen3.6 towers have 72).  A reader file with a larger one is a start error
 // of the GPU reader (the server then starts the CPU reader, which has no such limit).
 constexpr int kVitGpuMaxHeadDim = 96;
+// Pixtral (Mistral's patch_merge tower) has 128-value heads (width 2048, 16 heads): its own path handles them, and the
+// generic attention kernels take up to 128; Qwen's towers keep the 96 limit above.
+constexpr int kVitGpuPixtralMaxHeadDim = 128;
 // Starting the GPU context on a GPU that shares the system RAM (DGX Spark GB10, cudaDevAttrIntegrated): a new CUDA context needs physically contiguous memory
 // (blocks of 2 MiB and up); when the kernel has almost none free, cudaSetDevice fails with "out of memory" although tens of GiB are free, and the same call 1 to 5 s
 // later succeeds (the kernel compacts memory in between; RESULTS-SPARK.md, 11-11: a probe context failed at 5 of 6 starts, every retry within 5 s succeeded).
@@ -45,10 +49,17 @@ inline bool vit_gpu_retry_context(bool linux_cuda_build, bool integrated_gpu, bo
     return linux_cuda_build && integrated_gpu && out_of_memory && retries_done >= 0 && retries_done < kVitCtxRetries;
 }
 
+struct VitLoadProf {
+    double cuda_init_ms = 0.0;
+    double cublas_create_ms = 0.0;
+    double weights_upload_ms = 0.0;
+    double size_buffers_ms = 0.0;
+};
+
 class VitGpu {
 public:
     VitGpu();
-    ~VitGpu();
+    virtual ~VitGpu();
     VitGpu(const VitGpu&) = delete;
     VitGpu& operator=(const VitGpu&) = delete;
 
@@ -66,11 +77,49 @@ public:
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // Preloads active GPU pipelines so fast warmup can skip a full dummy forward pass (Metal only).
+    // Returns true when pipelines were preloaded; false falls back to the standard warmup forward pass.
+#ifdef STRATA_VIT_METAL
+    virtual bool fast_warmup_psos(const VitGeometry& g, std::string& err);
+#else
+    virtual bool fast_warmup_psos(const VitGeometry&, std::string&) { return false; }
+#endif
+
+#ifdef STRATA_VIT_CUDA
+    // True when the CUDA vision fast path (STRATA_VIT_CUDA_FAST) is active on a supported Qwen3/4 tower and RGB8 can be prepared on the GPU.
+    bool supports_fast_u8() const;
+
+    // Fused GPU bicubic resize + pad + normalise + 2x2-merge patchify + encode (CUDA vision fast path).
+    bool encode_u8(const ImageU8& src, int min_tokens, int max_tokens, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+#endif
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 
+    // Per-phase load breakdown populated when STRATA_VIT_PROF is set (!= "0").
+    const VitLoadProf& load_prof() const { return load_prof_; }
+
 private:
     std::unique_ptr<VitGpuImpl> impl_;
+    VitLoadProf load_prof_{};
 };
+
+#ifdef STRATA_VIT_CUDA
+// Pure tier-whitelist resolver for STRATA_VIT_CUDA_FAST (default ON strictly on verified Windows 8 GiB sm_120 WDDM,
+// and on 12..28 GiB host RAM when STRATA_CUDA_WIN8G_LOW_RAM is explicitly enabled).
+bool vit_gpu_cuda_fast_enabled(bool is_windows, bool is_wddm, bool is_single_discrete_gpu,
+                               int major, int minor, uint64_t total_vram_bytes,
+                               uint64_t host_ram_bytes, const char* fast_env,
+                               const char* autotune_env,
+                               const char* low_ram_env = nullptr);
+
+// Standalone unit-test entry points for CUDA vision fast-path kernels (test_vit_cuda_fast.cu).
+bool vit_cuda_test_prep_patches(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, std::vector<float>& patches_out, int& pw, int& ph,
+                                std::string& err);
+bool vit_cuda_test_fa_bq128(int N, int H, int HD, const uint16_t* q_f16, const uint16_t* k_f16, const uint16_t* v_f16, std::vector<float>& out_ref_bq64,
+                            std::vector<float>& out_bq128_f32, std::vector<uint16_t>& out_bq128_f16, bool& skipped_sm80, std::string& err);
+bool vit_cuda_test_layernorm(int rows, int D, float eps, const float* x_in, const float* y_in, const float* rbias_in, const float* w_in, const float* b_in,
+                             std::vector<float>& ln_out, std::vector<float>& res_x_out, std::vector<float>& res_ln_out, std::string& err);
+#endif
 
 }  // namespace strata_vit

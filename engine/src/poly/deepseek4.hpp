@@ -26,6 +26,8 @@ protected:
     void begin_pass() override;
     size_t recurrent_floats() const override { return 0; }
     size_t extra_bytes() const override;
+    void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void alloc_caches() override;
@@ -38,10 +40,13 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    bool supports_planar_moe_n16_routing() const override;
     void moe_shared(const Layer& L, int il, int n) override;
     int head_key(int il, int n) const override;
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+
     /// A compressor: its weights, and the rows of the positions whose block is not done yet, in two rings.
     struct Squeeze {
         Dev wkv, wgate, ape, norm;
@@ -71,6 +76,7 @@ private:
     void squeeze(Block& B, Squeeze& S, int64_t pos, int n);
     void out_proj(Block& B, int n);
     void pair(const Dev& a, const Dev& b, float* ya, float* yb, int n);
+    void save_layer_extra(const Block& B, int64_t pos, uint8_t* dst);
     size_t layer_extra(const Block& B) const;
     int keep_rows(const Block& B) const;
 

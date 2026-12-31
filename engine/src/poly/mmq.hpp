@@ -36,12 +36,40 @@ public:
     static bool nvfp4(int ggml_type, int64_t w_cols);
     /// True when STRATA_POLY_NVFP4_FAST=1 opt-in Blackwell NVFP4 prefill fast path is active.
     static bool nvfp4_fast();
+    /// True when Blackwell sm_120a 128x128 planar-activation two-term NVFP4 prefill path is active.
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    static bool nvfp4_sm120_active() { return false; }
+#else
+    static bool nvfp4_sm120_active();
+#endif
+
+    /// Fused SwiGLU + clamp -> two-term NVFP4 activation quantization (STRATA_POLY_NVFP4_SWIGLU_FUSE=1).
+    /// Returns true if the fused Blackwell sm_120 NVFP4 path launched (writing `xq` directly from interleaved
+    /// [rows, 2 * n_ff] gate|up rows); returns false when !nvfp4(ggml_type, n_ff) or on non-sm_120 / non-CUDA builds.
+    static bool swiglu_nvfp4(const float* gu, void* xq, int ggml_type, int n_ff, int64_t rows, float limit,
+                             float g_scale, float u_scale, const int32_t* ex_ids, const float* g_scales,
+                             const float* u_scales, void* stream);
 
     /// The rows of a product with a matrix of ggml_type: row i of xq is row ids[i] of x, or row i when ids is null.
     /// x has ld floats a row, 16-byte aligned.  The rows are interleaved in xq, so a product takes the xq of one
     /// call whole.
     static void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
                          int64_t rows, void* stream);
+    /// Direct BF16-input quantization for NVFP4 x2 on CUDA SM120+ (returns false on unsupported paths so caller
+    /// converts BF16 -> FP32 and falls back to quantize()).
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    static bool quantize_bf16(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) {
+        return false;
+    }
+#else
+    static bool quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                              int64_t rows, void* stream);
+#endif
+    /// True when quantize_slice() can write pack slices directly into a pre-sized total_rows xq buffer (e.g. NVFP4 x2).
+    static bool supports_quantize_slice(int ggml_type, int64_t cols);
+    /// Quantize `pack_rows` rows of x directly into [row_offset, row_offset + pack_rows) of a `total_rows` xq buffer.
+    static void quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                               int64_t pack_rows, int64_t row_offset, int64_t total_rows, void* stream);
 
     /// ids values past a matrix's last row that mul() may read: llama.cpp's tiles load the ids of a whole tile of up
     /// to 128 rows, also where the matrix has fewer.  They are read, never used.
@@ -63,6 +91,132 @@ public:
     void mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                 const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                 int64_t ld_dst, void* stream, const int32_t* from = nullptr);
+
+    /// Fused NVFP4 product + weighted atomic scatter-add: multiplies like mul() and atomically adds row r scaled by
+    /// row_w[r] into row row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend,
+    /// tensor type, shape, or arguments.
+    bool mul_scatter(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                     const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                     int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from = nullptr) const;
+
+    /// Fused NVFP4 product at 64-bit byte offsets `at[0..n-1]` from `w` + weighted atomic scatter-add into row
+    /// row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend, tensor type, shape,
+    /// or arguments.
+    bool mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n,
+                        const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
+                        int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+                        const int32_t* from = nullptr) const;
+
+    /// GPU MoE routing grouper + flattened tile-plan builder for all-cached NVFP4 prefill (Blackwell sm_120).
+    /// Returns false when unsupported on this backend or with invalid arguments.
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    static bool nvfp4_group_route(const int32_t*, const float*, const float*, int, int, int, int32_t*, int32_t*,
+                                  int32_t*, float*, int32_t*, uint32_t*, int32_t*, int, void*) {
+        return false;
+    }
+    static bool nvfp4_group_route_128(const int32_t*, const float*, const float*, int, int, int, int32_t*, int32_t*,
+                                      int32_t*, float*, int32_t*, uint32_t*, int32_t*, int, void*) {
+        return false;
+    }
+    static bool quantize_planar(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) {
+        return false;
+    }
+    static bool quantize_planar_bf16(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) {
+        return false;
+    }
+    bool mul_at_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                     const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*,
+                     const int32_t* = nullptr) const {
+        return false;
+    }
+    bool mul_at_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                         const uint32_t*, const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*,
+                         const int32_t* = nullptr, bool = false) const {
+        return false;
+    }
+    bool mul_at_flat_swiglu(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                            const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
+                            const float*, const float*, void*, const int32_t* = nullptr) const {
+        return false;
+    }
+    bool mul_at_flat_swiglu_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                                const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
+                                const float*, const float*, void*, const int32_t* = nullptr, bool = false) const {
+        return false;
+    }
+    bool mul_at_scatter_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                             const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                             int64_t, void*, const int32_t* = nullptr) const {
+        return false;
+    }
+    bool mul_at_scatter_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                                 const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                                 int64_t, void*, const int32_t* = nullptr, bool = false) const {
+        return false;
+    }
+#else
+    static bool nvfp4_group_route(const int32_t* d_ids, const float* d_wts, const float* d_s_down, int n_expert,
+                                  int n_used, int n_tok, int32_t* d_bounds, int32_t* d_offsets, int32_t* d_tok,
+                                  float* d_row_w, int32_t* d_ex, uint32_t* d_tiles, int32_t* d_num_tiles, int max_tiles,
+                                  void* stream);
+
+    static bool nvfp4_group_route_128(const int32_t* d_ids, const float* d_wts, const float* d_s_down, int n_expert,
+                                      int n_used, int n_tok, int32_t* d_bounds, int32_t* d_offsets, int32_t* d_tok,
+                                      float* d_row_w, int32_t* d_ex, uint32_t* d_tiles, int32_t* d_num_tiles,
+                                      int max_tiles, void* stream);
+
+    static bool quantize_planar(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                                int64_t rows, void* stream);
+
+    static bool quantize_planar_bf16(const uint16_t* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols,
+                                     int64_t ld, int64_t rows, void* stream);
+
+    /// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` indexed by expert ID `e` in `tiles`.
+    /// Returns false when unsupported on this backend, tensor type, shape, or arguments.
+    bool mul_at_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, const void* xq,
+                     const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                     const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
+                     const int32_t* from = nullptr) const;
+
+    /// Blackwell sm_120a 128x128 planar-activation flattened-tile NVFP4 product at 64-bit byte offsets `at[e]`.
+    /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
+    bool mul_at_flat_128(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
+                         const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
+                         int max_tiles, const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst,
+                         void* stream, const int32_t* from = nullptr, bool at_aligned16 = false) const;
+
+    /// Single-launch flattened-tile NVFP4 paired Gate+Up product with fused FP32 SwiGLU + clamp epilogue
+    /// (`n_ff % 64 == 0`), writing FP32 SwiGLU directly into `dst`. Returns false when unsupported.
+    bool mul_at_flat_swiglu(const void* w, const int64_t* at, int ggml_type, int64_t n_ff, int64_t w_cols,
+                            const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
+                            int max_tiles, int64_t total_rows, float* dst, int64_t ld_dst, float limit, float g_scale,
+                            float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                            const int32_t* from = nullptr) const;
+
+    /// Blackwell sm_120a 128x128 planar-activation paired Gate+Up product with fused FP32 SwiGLU + clamp epilogue.
+    /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
+    bool mul_at_flat_swiglu_128(const void* w, const int64_t* at, int ggml_type, int64_t n_ff, int64_t w_cols,
+                                const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
+                                int max_tiles, int64_t total_rows, float* dst, int64_t ld_dst, float limit,
+                                float g_scale, float u_scale, const float* g_scales, const float* u_scales,
+                                void* stream, const int32_t* from = nullptr, bool at_aligned16 = false) const;
+
+    /// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` + fused weighted atomic scatter-add
+    /// into row row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend, tensor type,
+    /// shape, or arguments.
+    bool mul_at_scatter_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
+                             const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
+                             int max_tiles, const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst,
+                             int64_t ld_dst, void* stream, const int32_t* from = nullptr) const;
+
+    /// Blackwell sm_120a 128x128 planar-activation row_tile-major scatter-add NVFP4 Down projection.
+    /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
+    bool mul_at_scatter_flat_128(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
+                                 const void* xq, const int32_t* bounds, const uint32_t* tiles,
+                                 const int32_t* num_tiles, int max_tiles, const int32_t* row_tok, const float* row_w,
+                                 int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
+                                 const int32_t* from = nullptr, bool at_aligned16 = false) const;
+#endif
 
 #if defined(STRATA_GPU_SYCL)
     /// mul_swiglu() takes a gate_up matrix of ggml_type [w_rows, w_cols] (gate rows, then as many up rows).

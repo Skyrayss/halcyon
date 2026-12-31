@@ -32,12 +32,14 @@ add_library(strata_spec STATIC ${_poly_src}/spec/suffix_drafter.cpp ${_poly_src}
             ${_poly_src}/spec/draft_policy.cpp ${_poly_src}/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC ${STRATA_ROOT}/include)
 
-set(_poly_sycl_flags -fsycl)
+# #775: per-kernel device code split isolates Xe2-only SPIR-V extensions (SPV_INTEL_2d_block_io) into their own
+# device images so Intel Arc Alchemist (DG2) JIT-compiles standard SG32 kernels without Invalid SPIR-V module errors.
+set(_poly_sycl_flags -fsycl -fsycl-device-code-split=per_kernel)
 if(STRATA_POLY_SYCL_AOT)
   list(APPEND _poly_sycl_flags -fsycl-targets=spir64_gen,spir64)
-  set(_poly_sycl_link -fsycl -fsycl-targets=spir64_gen,spir64 "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${STRATA_POLY_SYCL_AOT}\"")
+  set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel -fsycl-targets=spir64_gen,spir64 "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${STRATA_POLY_SYCL_AOT}\"")
 else()
-  set(_poly_sycl_link -fsycl)
+  set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel)
 endif()
 # the SPIR-V extensions of the Xe built-ins some kernels take (2D block loads, dpas with registers, dp4a)
 list(APPEND _poly_sycl_link "SHELL:-Xspirv-translator -spirv-ext=+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate,+SPV_KHR_integer_dot_product")
@@ -55,9 +57,13 @@ target_link_options(strata_poly_sycl_gpu PUBLIC ${_poly_sycl_link})
 set(_poly_kernels ${_poly_dir}/src/poly/basic.cpp ${_poly_dir}/src/poly/blas.cpp ${_poly_dir}/src/poly/mmvq.cpp
                   ${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
                   ${_poly_dir}/src/poly/inkling_draft.cpp ${_poly_dir}/src/poly/qwen4.cpp
-                  ${_poly_dir}/src/poly/qwen4_qsa.cpp ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp)
+                  ${_poly_dir}/src/poly/qwen4_qsa.cpp ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
+                  ${_poly_dir}/src/poly/dflash2_kernels.cpp ${_poly_dir}/src/poly/draft_head_q4.cpp
+                  ${_poly_dir}/src/poly/draft_head_screen.cpp)
+# Qwen4's DFlash2 drafter: dflash2.cpp is dflash2_poly.cu's host code over poly_compat (plain C++, as the shared host
+# files are), dflash2_kernels.cpp its kernels
 add_library(strata_poly_sycl_kernels STATIC ${_poly_dir}/src/poly/host.cpp ${_poly_dir}/src/poly/unported.cpp
-            ${_poly_dir}/src/poly/dflash2_unported.cpp ${_poly_dir}/src/poly/dmtp_unported.cpp ${_poly_kernels})
+            ${_poly_dir}/src/poly/dflash2.cpp ${_poly_dir}/src/poly/dmtp_unported.cpp ${_poly_kernels})
 target_include_directories(strata_poly_sycl_kernels PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly ${_poly_src})
 set_source_files_properties(${_poly_kernels} PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags}")
 # Inkling 2's kernels at -fp-model=precise: every operation as written, no reciprocal or approximate division and no
@@ -68,16 +74,22 @@ set_source_files_properties(${_poly_kernels} PROPERTIES COMPILE_OPTIONS "${_poly
 set_source_files_properties(${_poly_dir}/src/poly/inkling.cpp ${_poly_dir}/src/poly/inkling_attend.cpp
                             ${_poly_dir}/src/poly/qwen4.cpp ${_poly_dir}/src/poly/qwen4_qsa.cpp
                             ${_poly_dir}/src/poly/qwen4_gdn.cpp ${_poly_dir}/src/poly/qwen4_extra.cpp
+                            ${_poly_dir}/src/poly/draft_head_q4.cpp ${_poly_dir}/src/poly/draft_head_screen.cpp
                             PROPERTIES COMPILE_OPTIONS "${_poly_sycl_flags};-fp-model=precise")
 target_link_libraries(strata_poly_sycl_kernels PUBLIC strata_poly_sycl_gpu)
 find_package(MKL CONFIG REQUIRED)   # oneMKL's SYCL BLAS: gemm_f32 and a prompt's attention (src/poly/blas.cpp)
 target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
 
 # the engine: engine/cmake/strata_poly.cmake's strata-poly without its .cu files; Qwen4's PLE reader (--ple-direct) with it
-add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_src}/poly/expert_card.cpp
-            ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
+add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
+            ${_poly_src}/poly/engine_kv_cow.cpp ${_poly_src}/poly/engine_state_io.cpp
+            ${_poly_src}/poly/engine_dispatch_summary.cpp ${_poly_src}/poly/engine_mirror_stage.cpp
+            ${_poly_src}/poly/engine_vmm.cpp ${_poly_src}/poly/engine_moe_prefill.cpp
+            ${_poly_src}/poly/cuda_window_graph.cpp
+            ${_poly_src}/poly/expert_card.cpp
+            ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
-            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
+            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/qwen4_state_io.cpp ${_poly_src}/poly/qwen4_draft_head.cpp ${_poly_src}/poly/qwen4_cuda_solo_decode.cpp ${_poly_src}/poly/qwen4_batch_tree16.cpp ${_poly_src}/poly/tree_leviathan.cpp ${_poly_src}/poly/solo_tree16_leviathan.cpp ${_poly_src}/poly/inkling2.cpp
             ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
             ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/poly/win_direct_io.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
@@ -99,7 +111,7 @@ target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels st
 if(NOT TARGET strata_poly_xgrammar)
   add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
 endif()
-add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/grammar.cpp)
+add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/cli_options.cpp ${_poly_src}/poly/grammar.cpp)
 target_link_libraries(strata-poly PRIVATE strata_poly_sycl_engine strata_poly_xgrammar)
 # the engine's logits for a list of tokens, to hold against llama.cpp's, run by hand as on CUDA (cmake/strata_poly.cmake)
 add_executable(poly_logits_dump ${_poly_src}/poly/logits_dump.cpp)
@@ -111,10 +123,31 @@ if(BUILD_TESTING)
   target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
   add_test(NAME poly_grammar_test COMMAND poly_grammar_test)
   set_tests_properties(poly_grammar_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(think_budget_test ${_poly_src}/poly/think_budget_test.cpp)
+  target_include_directories(think_budget_test PRIVATE ${_poly_src}/poly)
+  target_link_libraries(think_budget_test PRIVATE Threads::Threads)
+  add_test(NAME think_budget_test COMMAND think_budget_test)
+  set_tests_properties(think_budget_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(sampler_guard_test ${_poly_src}/poly/sampler_guard_test.cpp)
+  target_include_directories(sampler_guard_test PRIVATE ${_poly_src}/poly)
+  target_link_libraries(sampler_guard_test PRIVATE Threads::Threads)
+  add_test(NAME sampler_guard_test COMMAND sampler_guard_test)
+  set_tests_properties(sampler_guard_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(sampler_fast_topp_test ${_poly_src}/poly/sampler_fast_topp_test.cpp)
+  target_include_directories(sampler_fast_topp_test PRIVATE ${_poly_src}/poly)
+  target_link_libraries(sampler_fast_topp_test PRIVATE Threads::Threads)
+  add_test(NAME sampler_fast_topp_test COMMAND sampler_fast_topp_test)
+  set_tests_properties(sampler_fast_topp_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(poly_solo_tree16_leviathan_test ${_poly_src}/poly/solo_tree16_leviathan_test.cpp ${_poly_src}/poly/solo_tree16_leviathan.cpp)
+  target_include_directories(poly_solo_tree16_leviathan_test PRIVATE ${_poly_src}/poly)
+  target_compile_definitions(poly_solo_tree16_leviathan_test PRIVATE STRATA_POLY_SOLO_TREE16_STANDALONE=1)
+  target_link_libraries(poly_solo_tree16_leviathan_test PRIVATE Threads::Threads)
+  add_test(NAME poly_solo_tree16_leviathan_test COMMAND poly_solo_tree16_leviathan_test)
+  set_tests_properties(poly_solo_tree16_leviathan_test PROPERTIES LABELS "sycl;poly;cpu")
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)
-  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig)
+  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec)
     add_executable(poly_sycl_${t}_test ${_poly_dir}/poly_tests/${t}_test.cpp)
     target_compile_options(poly_sycl_${t}_test PRIVATE ${_poly_sycl_flags})
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})
@@ -122,6 +155,18 @@ if(BUILD_TESTING)
     add_test(NAME poly_sycl_${t} COMMAND poly_sycl_${t}_test)
     set_tests_properties(poly_sycl_${t} PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu)
   endforeach()
+  # the DFlash2 drafter's XMX attention: both query tiles a work-group = a tile a work-group, bitwise
+  add_executable(poly_sycl_df2_attn_test ${_poly_dir}/poly_tests/df2_attn_test.cpp)
+  target_compile_options(poly_sycl_df2_attn_test PRIVATE ${_poly_sycl_flags})
+  target_include_directories(poly_sycl_df2_attn_test PRIVATE ${STRATA_ROOT}/include ${_poly_src} ${_poly_dir}/src/poly)
+  target_link_libraries(poly_sycl_df2_attn_test PRIVATE strata_poly_sycl_kernels strata_poly_sycl_gpu strata_quant)
+  add_test(NAME poly_sycl_df2_attn COMMAND poly_sycl_df2_attn_test)
+  set_tests_properties(poly_sycl_df2_attn PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
+  # DIAGNOSTIC (not a ctest): native_mmvq time per call on Qwen4's dense Q8_0 shapes, 1..8 columns
+  add_executable(poly_sycl_mmvq_bench ${_poly_dir}/poly_tests/mmvq_bench.cpp)
+  target_compile_options(poly_sycl_mmvq_bench PRIVATE ${_poly_sycl_flags})
+  target_include_directories(poly_sycl_mmvq_bench PRIVATE ${STRATA_ROOT}/include ${_poly_src})
+  target_link_libraries(poly_sycl_mmvq_bench PRIVATE strata_poly_sycl_kernels strata_poly_sycl_gpu strata_quant)
   # route_test.cu from src/poly: host code only (CUDA runtime calls and route_rows()), so it compiles unchanged as C++
   # over poly_compat, as the engine does, against this port's route_rows(); with rows of NaN or -inf scores, which
   # never give the sentinel id
@@ -156,7 +201,7 @@ if(BUILD_TESTING)
   set_tests_properties(poly_sycl_graph_threads PROPERTIES LABELS "sycl;gpu;poly" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
   # Inkling 2's kernel tests from src/poly: host code only (CUDA runtime calls and the kernels' entry points), so they
   # compile unchanged as C++ over poly_compat, as the engine does, against this port's kernels
-  foreach(t inkling2 inkling2_attend qwen4)
+  foreach(t inkling2 inkling2_attend qwen4 dflash2_poly draft_head_screen)
     set_source_files_properties(${_poly_src}/poly/${t}_test.cu PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
     add_executable(poly_sycl_${t}_test ${_poly_src}/poly/${t}_test.cu)
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly ${_poly_src})
@@ -171,4 +216,21 @@ if(BUILD_TESTING)
   set_tests_properties(poly_sycl_inkling2 PROPERTIES LABELS "sycl;gpu;inkling" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
   add_test(NAME poly_sycl_qwen4 COMMAND poly_sycl_qwen4_test)
   set_tests_properties(poly_sycl_qwen4 PROPERTIES LABELS "sycl;gpu;poly;qwen4" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77)
+  # the DFlash2 drafter's synthetic suite (CPU reference parity in BF16, Q8_0 and Q4_0, causal and not, graphs on and
+  # off, the tap bounds); with --model-dir DIR it loads a real drafter and times it, as on CUDA
+  add_test(NAME poly_sycl_dflash2 COMMAND poly_sycl_dflash2_poly_test)
+  set_tests_properties(poly_sycl_dflash2 PROPERTIES LABELS "sycl;gpu;poly;qwen4" RESOURCE_LOCK sycl_gpu SKIP_RETURN_CODE 77
+                       TIMEOUT 600)
+  # the 2-bit screen draft head against a full-vocab float reference, its top-1, and Leviathan's rejection sampling
+  # (draft_head_screen.cpp); its timing section's limit is the CUDA build's
+  target_link_libraries(poly_sycl_draft_head_screen_test PRIVATE strata_spec)
+  add_test(NAME poly_sycl_draft_head_screen COMMAND poly_sycl_draft_head_screen_test)
+  set_tests_properties(poly_sycl_draft_head_screen PROPERTIES LABELS "sycl;gpu;poly;qwen4" RESOURCE_LOCK sycl_gpu
+                       SKIP_RETURN_CODE 77 TIMEOUT 600)
+  add_executable(poly_likeliest_guard_test ${_poly_src}/poly/likeliest_guard_test.cpp)
+  target_include_directories(poly_likeliest_guard_test PRIVATE ${STRATA_ROOT}/include ${_poly_src}/poly)
+  target_link_libraries(poly_likeliest_guard_test PRIVATE strata_poly_sycl_engine)
+  add_test(NAME poly_likeliest_guard_test COMMAND poly_likeliest_guard_test)
+  set_tests_properties(poly_likeliest_guard_test PROPERTIES LABELS "sycl;gpu;poly;synthetic" RESOURCE_LOCK sycl_gpu
+                       SKIP_RETURN_CODE 77 TIMEOUT 180)
 endif()

@@ -13,6 +13,7 @@
 #include "dev.hpp"
 #include "xe.hpp"
 
+#include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -54,10 +55,7 @@ constexpr int kVAhead = 8;
 int g_vahead_force = -1;
 bool attn_v_ahead_host() {
     if (g_vahead_force >= 0) return g_vahead_force == 1;
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_ATTN_VAHEAD");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_SYCL_Q4_ATTN_VAHEAD", true);
     return on;
 }
 
@@ -496,16 +494,18 @@ void attend_batch(void* stream, const float* q, const uint16_t* keys, const uint
 // Not the bits of attend_batch (fp16 p and products, another summation order): poly_tests/pattn_test.cpp holds it
 // against a double reference (5.9e-5 and 8.8e-5 of the output's magnitude); STRATA_SYCL_Q4_PATTN=1 turns it on.
 int g_pattn_force = -1;   // q4_sycl_pattn_force(): the tests' choice over the environment
-bool pattn_on() {
+bool pattn_on(void* stream) {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_PATTN");
+        const char* v = env::env_nonempty_str("STRATA_SYCL_Q4_PATTN");
         return v && v[0] == '1';
     }();
-    return g_pattn_force >= 0 ? g_pattn_force != 0 : on;
+    if (!(g_pattn_force >= 0 ? g_pattn_force != 0 : on)) return false;
+    return strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
 }
 
 // pattn_q16(): Q's fp16 hi and lo, [row][KV head][hi, lo][head][dim], in a device buffer of this file's own (grown
 // when a launch needs more; the prompt's launches are not in graphs)
+void q16_convert(void* stream, const float* qp, uint16_t* dst, int n_head, int n_kv, int rows);
 const uint16_t* pattn_q16(void* stream, const float* qp, int n_head, int n_kv, int rows) {
     constexpr int D = 256;
     static uint16_t* buf = nullptr;
@@ -521,7 +521,12 @@ const uint16_t* pattn_q16(void* stream, const float* qp, int n_head, int n_kv, i
         if (!buf) throw std::runtime_error("pattn_q16: out of device memory");
         cap = need;
     }
-    uint16_t* dst = buf;
+    q16_convert(stream, qp, buf, n_head, n_kv, rows);
+    return buf;
+}
+
+void q16_convert(void* stream, const float* qp, uint16_t* dst, int n_head, int n_kv, int rows) {
+    constexpr int D = 256;
     const int G = n_head / n_kv;
     q(stream).parallel_for(sycl::range<1>((size_t) rows * n_head * D), [=](sycl::id<1> i) {
         const size_t e = i[0];
@@ -535,7 +540,6 @@ const uint16_t* pattn_q16(void* stream, const float* qp, int n_head, int n_kv, i
         dst[at] = sycl::bit_cast<uint16_t>(hi);
         dst[at + (size_t) G * D] = sycl::bit_cast<uint16_t>(lo);
     });
-    return buf;
 }
 
 // the kernel with 256 registers a thread and sub-groups of 16, as its properties (get(properties_tag))
@@ -551,12 +555,19 @@ template <class F> void pattn_launch(sycl::handler& h, size_t groups, F body) {
     h.parallel_for(sycl::nd_range<1>(groups * 64, 64), PattnKernel<F>{body});
 }
 
-void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, const uint16_t* vals,
-                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, float* out, int n_head,
-                        int n_kv, int rows, float scale) {
+// RT rows a tile: 4 for a prompt (a work-group takes the union of the 4 rows' cells), 1 for the decode tile (a row's
+// sums then depend on its own cells only, as in attend_split).
+// PART (STRATA_SYCL_Q4_DEC_TILE=1, decode rows <= 16, opt-in): the cells split n_split ways by position, a work-group
+// a part (span = the tile's largest cell / n_split, rounded up to 32), each writing its columns' unnormalized
+// sums, maxima and totals for attend_merge() instead of the output; q16 is the caller's (decode: a buffer of its own).
+template <bool PART, int RT = 4>
+void attend_tile_impl(void* stream, const uint16_t* q16, const uint16_t* keys, const uint16_t* vals,
+                      const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, float* out, int n_head,
+                      int n_kv, int rows, float scale, float* part_acc, float* part_m, float* part_l, int n_split) {
     constexpr int D = 256, G = 8, R = 4, NC = R * G, SS = 64, HC = SS / 2, WC = 2048, WW = WC / 32;
-    const uint16_t* q16 = pattn_q16(stream, qp, n_head, n_kv, rows);
-    const size_t tiles = size_t((rows + R - 1) / R);
+    constexpr int NP = (RT * G + 15) / 16;   // column pairs (dpas N = 16 columns) with a row of this tile in them
+    if constexpr (!PART) n_split = 1;
+    const size_t tiles = size_t((rows + RT - 1) / RT);
     q(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> l_sc(sycl::range<1>(NC * SS), h);         // [column][cell] scores
         sycl::local_accessor<uint16_t, 1> l_pt(sycl::range<1>(2 * NC * SS), h);  // [half][column][cell] fp16 p
@@ -564,13 +575,14 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
         sycl::local_accessor<uint32_t, 1> l_bm(sycl::range<1>(R * WW), h);       // [row][word] the window's cells
         sycl::local_accessor<uint16_t, 1> l_ls(sycl::range<1>(WC), h);           // the union, window offsets
         sycl::local_accessor<int, 1> l_n(sycl::range<1>(1), h);
-        pattn_launch(h, tiles * n_kv, [=](sycl::nd_item<1> it) {
+        pattn_launch(h, tiles * n_kv * (size_t) n_split, [=](sycl::nd_item<1> it) {
             auto sg = it.get_sub_group();
             auto wg = it.get_group();
             const int s = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
             const int tid = int(it.get_local_id(0));
-            const int tile = int(it.get_group(0)) / n_kv, kvh = int(it.get_group(0)) % n_kv;
-            const int qi0 = tile * R;
+            const int part = int(it.get_group(0)) % n_split, tk = int(it.get_group(0)) / n_split;
+            const int tile = tk / n_kv, kvh = tk % n_kv;
+            const int qi0 = tile * RT;
             float* sc = l_sc.get_multi_ptr<sycl::access::decorated::no>().get();
             uint16_t* pt_all = l_pt.get_multi_ptr<sycl::access::decorated::no>().get();
             float* al_all = l_al.get_multi_ptr<sycl::access::decorated::no>().get();
@@ -582,10 +594,16 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
             int top = -1;   // the largest selected cell of the 4 rows
 #pragma unroll
             for (int r = 0; r < R; ++r) {
-                cnt[r] = (qi0 + r < rows) ? sel_count[qi0 + r] : 0;
+                cnt[r] = (r < RT && qi0 + r < rows) ? sel_count[qi0 + r] : 0;
                 for (int i = tid; i < cnt[r]; i += 64) top = sycl::max(top, (int) sel_ids[(size_t) (qi0 + r) * sel_cap + i]);
             }
             top = sycl::reduce_over_group(wg, top, sycl::maximum<int>());
+            int lo = 0, hi = top + 1;   // this work-group's cells
+            if constexpr (PART) {
+                const int span = ((top + 1 + n_split - 1) / n_split + 31) & ~31;
+                lo = part * span;
+                hi = sycl::min(top + 1, lo + span);
+            }
             const size_t kv_row = (size_t) n_kv * D;
             const int col = tid >> 1, hf = tid & 1;   // softmax: this lane's column and half of the step's cells
             float m_c = -kFltMax, l_c = 0.0f;
@@ -596,7 +614,7 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
                 for (int t = 0; t < 8; ++t) acc_o[p][t] = 0.0f;
             int buf = 0;
 
-            for (int w0 = 0; w0 <= top; w0 += WC) {
+            for (int w0 = lo; w0 < hi; w0 += WC) {
                 sycl::group_barrier(wg);   // the last window's list and bitmaps are read
                 for (int i = tid; i < R * WW; i += 64) bm[i] = 0u;
                 sycl::group_barrier(wg);
@@ -604,7 +622,7 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
                 for (int r = 0; r < R; ++r)
                     for (int i = tid; i < cnt[r]; i += 64) {
                         const int o = sel_ids[(size_t) (qi0 + r) * sel_cap + i] - w0;
-                        if (o >= 0 && o < WC) {
+                        if (o >= 0 && o < WC && w0 + o < hi) {
                             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                              sycl::access::address_space::local_space>
                                 a(bm[r * WW + (o >> 5)]);
@@ -636,6 +654,7 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
                             const xe::i8v b1 = *reinterpret_cast<const xe::i8v*>(kp + k2 * 32 + 16);
 #pragma unroll
                             for (int r = 0; r < R; ++r) {
+                                if (r >= RT) continue;   // (the decode tile: one row a work-group)
                                 const int qr = sycl::min(qi0 + r, rows - 1);
 #pragma unroll
                                 for (int lv = 0; lv < 2; ++lv) {
@@ -659,7 +678,7 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
                         }
                     }
                     sycl::group_barrier(wg);
-                    {   // softmax of column col over cells HC hf .. HC hf + HC - 1
+                    if (col < NP * 16) {   // softmax of column col over cells HC hf .. HC hf + HC - 1 (whole sub-groups)
                         float xs[HC];
 #pragma unroll
                         for (int c = 0; c < HC; c += 8) {
@@ -695,7 +714,7 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
                     sycl::group_barrier(wg);
                     // P.V: this sub-group's 64 dimensions, both column pairs
 #pragma unroll
-                    for (int p = 0; p < 2; ++p) {
+                    for (int p = 0; p < NP; ++p) {
                         const float a = al[p * 16 + lane];
 #pragma unroll
                         for (int t = 0; t < 8; ++t) acc_o[p][t] *= a;
@@ -707,26 +726,49 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
                         const uint16_t* vp = vals + (size_t) (w0 + o) * kv_row + (size_t) kvh * D + s * 64;
                         xe::i8v b[2];
 #pragma unroll
-                        for (int p = 0; p < 2; ++p) b[p] = *reinterpret_cast<const xe::i8v*>(pt + (p * 16 + lane) * SS + kc * 16);
+                        for (int p = 0; p < NP; ++p) b[p] = *reinterpret_cast<const xe::i8v*>(pt + (p * 16 + lane) * SS + kc * 16);
 #pragma unroll
                         for (int t = 0; t < 8; ++t) {
                             const xe::s8v a = *reinterpret_cast<const xe::s8v*>(vp + t * 8);
 #pragma unroll
-                            for (int p = 0; p < 2; ++p)
+                            for (int p = 0; p < NP; ++p)
                                 acc_o[p][t] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, a, b[p], acc_o[p][t], xe::kFp16AB);
                         }
                     }
                 }
             }
 
+            if constexpr (PART) {   // the part's columns: maxima, totals and sums for attend_merge()
+                if (hf == 0) {
+                    const int r = col / G, hd = col % G;
+                    if (r < RT && qi0 + r < rows) {
+                        const size_t slot = ((size_t) (qi0 + r) * n_head + (size_t) kvh * G + hd) * n_split + part;
+                        part_m[slot] = m_c;
+                        part_l[slot] = l_c;
+                    }
+                }
+#pragma unroll
+                for (int p = 0; p < NP; ++p) {
+                    const int c = p * 16 + lane, r = c / G, hd = c % G;
+                    if (r >= RT || qi0 + r >= rows) continue;
+                    const size_t slot = ((size_t) (qi0 + r) * n_head + (size_t) kvh * G + hd) * n_split + part;
+                    float* o = part_acc + slot * D + s * 64;
+#pragma unroll
+                    for (int t = 0; t < 8; ++t)
+                        *reinterpret_cast<sycl::vec<float, 8>*>(o + t * 8) =
+                            sycl::vec<float, 8>(acc_o[p][t][0], acc_o[p][t][1], acc_o[p][t][2], acc_o[p][t][3],
+                                                acc_o[p][t][4], acc_o[p][t][5], acc_o[p][t][6], acc_o[p][t][7]);
+                }
+                return;
+            }
             // the totals by column through local memory (the score buffer, free after this barrier)
             sycl::group_barrier(wg);
             if (hf == 0) sc[col] = l_c;
             sycl::group_barrier(wg);
 #pragma unroll
-            for (int p = 0; p < 2; ++p) {
+            for (int p = 0; p < NP; ++p) {
                 const int c = p * 16 + lane, r = c / G, hd = c % G;
-                if (qi0 + r >= rows) continue;
+                if (r >= RT || qi0 + r >= rows) continue;
                 const float l = sc[c];
                 const float inv = l > 0.0f ? 1.0f / l : 0.0f;
                 float* o = out + ((size_t) (qi0 + r) * n_head + (size_t) kvh * G + hd) * D + s * 64;
@@ -739,6 +781,50 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
         });
     });
 }
+
+void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, const uint16_t* vals,
+                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, float* out, int n_head,
+                        int n_kv, int rows, float scale) {
+    const uint16_t* q16 = pattn_q16(stream, qp, n_head, n_kv, rows);
+    attend_tile_impl<false>(stream, q16, keys, vals, sel_ids, sel_cap, sel_count, out, n_head, n_kv, rows, scale,
+                            nullptr, nullptr, nullptr, 1);
+}
+
+// The decode rows' tile (STRATA_SYCL_Q4_DEC_TILE=1, opt-in; a row a work-group, kDecTileSplits parts): Q's fp16
+// hi and lo in a 16-row buffer of its own made at the first call (outside the prompt's growing one: decode calls are
+// recorded in graphs), then the parts, then attend_merge().
+int g_dec_tile_force = -1;
+bool dec_tile_on(void* stream) {
+    static const bool on = [] {
+        const char* v = env::env_nonempty_str("STRATA_SYCL_Q4_DEC_TILE");
+        return v && v[0] == '1';
+    }();
+    if (!(g_dec_tile_force >= 0 ? g_dec_tile_force != 0 : on)) return false;
+    return strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
+}
+// 16 rows of Q's hi and lo, made once (a host call; graphs record only the convert into it)
+uint16_t* dec_q16_buf(void* stream, int n_head) {
+    static uint16_t* buf = nullptr;
+    static size_t cap = 0;
+    const size_t need = (size_t) 16 * n_head * 256 * 2;
+    if (need > cap) {
+        sycl::queue& qq = q(stream).q;
+        if (buf) {
+            qq.wait();
+            sycl::free(buf, qq);
+            buf = nullptr;
+            cap = 0;
+        }
+        buf = sycl::malloc_device<uint16_t>(need, qq);
+        if (!buf) throw std::runtime_error("q4_qsa_attend: out of device memory");
+        cap = need;
+    }
+    return buf;
+}
+// parts a launch: the same for every number of rows, so a row's sums do not depend on how many rows a call has
+// (guesses give the text of no guesses). 8: on an Arc B390 (poly_tests/qsa_dec_test.cpp, 4K cache) the fastest of
+// 8/16/32 at 4 to 16 rows; 16 was faster at 1 or 2 rows (43 against 55 us).
+constexpr int kDecTileSplits = 8;
 
 // order_key(): a score's bits as an unsigned key that orders as the floats do (NaN lowest)
 inline uint32_t order_key(float s) {
@@ -840,11 +926,184 @@ void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const 
     });
 }
 
+namespace {
+// q4_qsa_score_batch_force() (poly_tests/qsa_score_test.cpp): 1 or 0 whatever STRATA_SYCL_Q4_IDX_BATCH says and
+// however many rows, -1 follows the switch.  Below 8 rows (a verify window) the 8-token kernel leaves lanes idle and
+// is slower on an Arc B390 (2 rows over 8,192 blocks: 149 us against 47), so those keep a sub-group a block and token.
+int g_idx_batch_force = -1;
+bool idx_batch_on(int rows) {
+    if (g_idx_batch_force >= 0) return g_idx_batch_force != 0;
+    if (rows < 8) return false;
+    static const bool on = env::env_flag_default("STRATA_SYCL_Q4_IDX_BATCH", true);
+    return on;
+}
+}  // namespace
+void q4_qsa_score_batch_force(int v) { g_idx_batch_force = v; }
+
+namespace {
+// Opt-in STRATA_SYCL_Q4_IDX_XMX=1: a prompt batch's block scores on the fp16 XMX engines.  The
+// queries and the pooled keys as fp16 hi + lo (hi = half(x), lo = half(x - hi)); each dot is hi.hi + lo.hi + hi.lo
+// (lo.lo left out), float sums.  A sub-group of 16 takes 16 blocks (a lane a block: dpas B) and 8 tokens (4 dpas A
+// tiles of 2 tokens x 4 heads), so a lane ends with each token's 4 head dots in registers and adds their relus in the
+// kernels' order of heads; no exchanges and no product in memory.  Other bits than the default kernels.  From 64 rows,
+// without a card position.
+bool idx_xmx_on(int rows, const long long* at, void* stream) {
+    static const bool env_on = [] {
+        const char* e = env::env_nonempty_str("STRATA_SYCL_Q4_IDX_XMX");
+        return e && e[0] == '1';
+    }();
+    if (!env_on || rows < 64 || at) return false;
+    return strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
+}
+uint16_t* g_idx_h = nullptr;
+size_t g_idx_h_cap = 0;
+constexpr int kIdxTok = 8;   // tokens a sub-group
+
+void idx_score_xmx(void* stream, const float* idx_q, const float* idx_pool, float* score, int score_stride,
+                   int max_blocks, int idx_block, long long pos, int rows) {
+    constexpr int D = 128;
+    const int rows_pad = (rows + kIdxTok - 1) / kIdxTok * kIdxTok;
+    const int mb_pad = (max_blocks + 15) / 16 * 16;
+    const size_t nq = (size_t) rows_pad * 4 * D, nk = (size_t) mb_pad * D;   // halves a level
+    const size_t need = 2 * nq + 2 * nk;
+    sycl::queue& qq = q(stream).q;
+    if (need > g_idx_h_cap) {
+        qq.wait();
+        if (g_idx_h) sycl::free(g_idx_h, qq);
+        g_idx_h = sycl::malloc_device<uint16_t>(need, qq);
+        if (!g_idx_h) throw std::runtime_error("q4_qsa_score: no memory for the IDX_XMX halves");
+        g_idx_h_cap = need;
+    }
+    uint16_t* qh = g_idx_h;          // [hi, lo][token * 4 + head][128]
+    uint16_t* kh = g_idx_h + 2 * nq; // [hi, lo][block][128]
+    const size_t nqv = (size_t) rows * 4 * D, nkv = (size_t) max_blocks * D;
+    q(stream).parallel_for(sycl::range<1>(nq + nk), [=](sycl::id<1> i) {
+        const size_t e = i[0];
+        const bool isq = e < nq;
+        const size_t x_at = isq ? e : e - nq;
+        const float x = isq ? (x_at < nqv ? idx_q[x_at] : 0.0f) : (x_at < nkv ? idx_pool[x_at] : 0.0f);
+        const sycl::half hi = sycl::half(sycl::clamp(x, -65504.0f, 65504.0f));
+        const sycl::half lo = sycl::half(x - float(hi));
+        uint16_t* dst = isq ? qh : kh;
+        const size_t lvl = isq ? nq : nk;
+        dst[x_at] = sycl::bit_cast<uint16_t>(hi);
+        dst[x_at + lvl] = sycl::bit_cast<uint16_t>(lo);
+    });
+    const size_t sgs = (size_t) (mb_pad / 16) * (rows_pad / kIdxTok);
+    constexpr int kWgSg = 4;
+    const size_t wgs = (sgs + kWgSg - 1) / kWgSg;
+    const int nbg = mb_pad / 16;
+    q(stream).parallel_for(sycl::nd_range<1>(wgs * kWgSg * 16, kWgSg * 16), grf256_sg16<sycl::nd_item<1>>([=](sycl::nd_item<1> it) {
+        const int lane = (int) it.get_sub_group().get_local_linear_id();
+        const size_t sgid = it.get_global_id(0) / 16;
+        if (sgid >= sgs) return;
+        const int bg = (int) (sgid % nbg), tg = (int) (sgid / nbg);
+        const int b = bg * 16 + lane, t0 = tg * kIdxTok;
+        const uint16_t* kp_hi = kh + (size_t) b * D;
+        const uint16_t* kp_lo = kp_hi + nk;
+        xe::f8v acc[kIdxTok / 2];
+#pragma unroll
+        for (int p = 0; p < kIdxTok / 2; ++p) acc[p] = 0.0f;
+#pragma unroll
+        for (int k2 = 0; k2 < D / 32; ++k2) {
+            const xe::i8v bh0 = *reinterpret_cast<const xe::i8v*>(kp_hi + k2 * 32);
+            const xe::i8v bh1 = *reinterpret_cast<const xe::i8v*>(kp_hi + k2 * 32 + 16);
+            const xe::i8v bl0 = *reinterpret_cast<const xe::i8v*>(kp_lo + k2 * 32);
+            const xe::i8v bl1 = *reinterpret_cast<const xe::i8v*>(kp_lo + k2 * 32 + 16);
+#pragma unroll
+            for (int p = 0; p < kIdxTok / 2; ++p) {
+                xe::i2v co;
+                co.x = k2 * 32;
+                co.y = (t0 + 2 * p) * 4;
+                xe::u16x16 ah, al;
+                __spirv_Subgroup2DBlockLoadINTEL(2, 16, 8, 2, qh, D * 2, rows_pad * 4, D * 2, co, &ah);
+                __spirv_Subgroup2DBlockLoadINTEL(2, 16, 8, 2, qh + nq, D * 2, rows_pad * 4, D * 2, co, &al);
+                acc[p] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, sycl::bit_cast<xe::s8v>(ah.lo), bh0, acc[p], xe::kFp16AB);
+                acc[p] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, sycl::bit_cast<xe::s8v>(ah.hi), bh1, acc[p], xe::kFp16AB);
+                acc[p] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, sycl::bit_cast<xe::s8v>(al.lo), bh0, acc[p], xe::kFp16AB);
+                acc[p] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, sycl::bit_cast<xe::s8v>(al.hi), bh1, acc[p], xe::kFp16AB);
+                acc[p] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, sycl::bit_cast<xe::s8v>(ah.lo), bl0, acc[p], xe::kFp16AB);
+                acc[p] = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, sycl::bit_cast<xe::s8v>(ah.hi), bl1, acc[p], xe::kFp16AB);
+            }
+        }
+        if (b >= max_blocks) return;
+        const float inv_sqrt_d = sycl::rsqrt(float(D));
+#pragma unroll
+        for (int p = 0; p < kIdxTok / 2; ++p)
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int t = t0 + 2 * p + u;
+                if (t >= rows) continue;
+                const long long nv = (pos + t + 1) / idx_block;
+                float total = 0.0f;
+#pragma unroll
+                for (int hd = 0; hd < 4; ++hd) {
+                    const float d = acc[p][u * 4 + hd];
+                    total += d > 0.0f ? d : 0.0f;
+                }
+                score[(size_t) t * score_stride + b] = b >= nv ? -std::numeric_limits<float>::infinity() : total * inv_sqrt_d;
+            }
+    }));
+}
+}  // namespace
+
 void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                   int max_blocks, int idx_heads, int idx_dim, int idx_block,
                   int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0 || max_blocks <= 0) return;
     const long long pos_l = (long long) pos;
+    if (idx_dim == 128 && idx_heads == 4 && idx_xmx_on(rows, at, stream)) {
+        idx_score_xmx(stream, idx_q, idx_pool, score, score_stride, max_blocks, idx_block, pos_l, rows);
+        return;
+    }
+    if (idx_dim == 128 && idx_heads == 4 && rows > 1 && idx_batch_on(rows)) {
+        // A prompt's scores (Qwen4: 4 heads of 128): a sub-group a block and 8 tokens, the 32 dots of the 8 tokens' 4
+        // heads summed at once by warp_sums<32>() (31 exchanges in place of 160).  Each lane's part of a dot is the
+        // kernel below's expression, each dot's sum warp_sum()'s additions, a token's heads added in the same order
+        // from 0: the same bits as a sub-group a block and token.  On an Arc B390 a 1,024-token batch scored 8,192
+        // blocks in 20.9 ms instead of 23.7 (STRATA_SYCL_Q4_IDX_BATCH=0 takes the kernel below).  Keeping 2
+        // tokens' queries in registers for 16 blocks instead (a tenth of the loads) took 27.1 ms.
+        constexpr int TT = 8;
+        q(stream).parallel_for(grid(groups(max_blocks, 8), groups(rows, TT), 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
+            const Cu cu{it};
+            const int warp = cu.tx() >> 5;
+            const int lane = cu.tx() & 31;
+            const int b = cu.bx() * 8 + warp;
+            const int t0 = cu.by() * TT;
+            if (b >= max_blocks) return;
+            const float* k4 = idx_pool + (size_t) b * 128 + lane * 4;
+            const float kx = k4[0], ky = k4[1], kz = k4[2], kw = k4[3];
+            float v[TT * 4];
+#pragma unroll
+            for (int tt = 0; tt < TT; ++tt) {
+                const int t = sycl::min(t0 + tt, rows - 1);
+                const float* qt = idx_q + (size_t) t * 4 * 128 + lane * 4;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float* q4 = qt + h * 128;
+                    v[tt * 4 + h] = kx * q4[0] + ky * q4[1] + kz * q4[2] + kw * q4[3];
+                }
+            }
+            int col;
+            const float d = warp_sums<TT * 4>(v, lane, col);   // col == lane: token lane / 4, head lane % 4
+            const float rl = d > 0.0f ? d : 0.0f;
+            const int first = lane & ~3;
+            const float r0 = shfl(rl, first), r1 = shfl(rl, first + 1), r2 = shfl(rl, first + 2), r3 = shfl(rl, first + 3);
+            if ((lane & 3) != 0) return;
+            const int t = t0 + (lane >> 2);
+            if (t >= rows) return;
+            const long long p = (at ? at[0] : pos_l) + t;
+            const long long nv = (p + 1) / idx_block;
+            float total = 0.0f;
+            total += r0;
+            total += r1;
+            total += r2;
+            total += r3;
+            score[(size_t) t * score_stride + b] =
+                b >= nv ? -std::numeric_limits<float>::infinity() : total * sycl::rsqrt(float(idx_dim));
+        });
+        return;
+    }
     // q4_qsa_score_kernel: a sub-group a block, score = (1/sqrt(idx_dim)) * sum_h relu(q[t, h] . pool[b])
     q(stream).parallel_for(grid(groups(max_blocks, 8), rows, 1, 256), [=](sycl::nd_item<3> it) STRATA_SG32 {
         const Cu cu{it};
@@ -1008,6 +1267,8 @@ void q4_qsa_attend_g8(bool on) { g_qsa_g8 = on; }
 void q4_sycl_pattn_force(int v) { g_pattn_force = v; }
 // For poly_tests/pattn_test.cpp: 1 or 0 turns attend_batch's value read-ahead on or off; -1 follows the environment
 void q4_attn_vahead_force(int v) { g_vahead_force = v; }
+// For poly_tests/qsa_dec_test.cpp: 1 or 0 takes the decode tile or not whatever the environment says; -1 follows it
+void q4_dec_tile_force(int v) { g_dec_tile_force = v; }
 
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
@@ -1022,6 +1283,19 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const size_t acc_floats = (size_t) rows * n_head * n_chunks * dim;
     const size_t ml_floats = (size_t) rows * n_head * n_chunks;
     const size_t need_floats = acc_floats + 2 * ml_floats;
+
+    if (rows <= 16 && part_buf != nullptr && !is_q8 && G == 8 && dim == 256 && ring == 0 && dec_tile_on(stream)) {
+        const int ns = std::min(kDecTileSplits, n_chunks);
+        const size_t acc_t = (size_t) rows * n_head * ns * dim, ml_t = (size_t) rows * n_head * ns;
+        if (part_floats >= acc_t + 2 * ml_t) {
+            uint16_t* q16 = dec_q16_buf(stream, n_head);
+            q16_convert(stream, q, q16, n_head, n_kv, rows);
+            attend_tile_impl<true, 1>(stream, q16, keys, vals, sel_ids, sel_cap, sel_count, nullptr, n_head, n_kv,
+                                      rows, scale, part_buf, part_buf + acc_t, part_buf + acc_t + ml_t, ns);
+            attend_merge(stream, part_buf, part_buf + acc_t, part_buf + acc_t + ml_t, out, ns, dim, n_head, rows);
+            return;
+        }
+    }
 
     if (rows <= 16 && part_buf != nullptr && part_floats >= need_floats) {
         float* part_acc = part_buf;
@@ -1044,7 +1318,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         }
         attend_merge(stream, part_acc, part_m, part_l, out, n_chunks, dim, n_head, rows);
     } else {
-        if (!is_q8 && G == 8 && dim == 256 && ring == 0 && pattn_on()) {
+        if (!is_q8 && G == 8 && dim == 256 && ring == 0 && pattn_on(stream)) {
             attend_prompt_tile(stream, q, keys, vals, sel_ids, sel_cap, sel_count, out, n_head, n_kv, rows, scale);
             return;
         }

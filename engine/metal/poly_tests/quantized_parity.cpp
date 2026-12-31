@@ -5,8 +5,11 @@
 #include "draft_head_q4.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
+#include "../src/poly/repack.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -23,8 +26,1277 @@ std::vector<float> mmq_rows(Buffer& q,const std::vector<float>& x,int ni,int row
     for(size_t i=0;i<x.size();++i){_Float16 d;std::memcpy(&d,qb.data()+(i/32)*36,2);v[i]=float(d)*reinterpret_cast<int8_t*>(qb.data())[(i/32)*36+4+i%32];}
     return v;
 }
-int main(){
+static int compare_q8_1_parity(const std::vector<unsigned char>& got, const std::vector<unsigned char>& ref,
+                               int n, int rows, const char* label, float rel_tol = 2e-3f) {
+    const size_t total = size_t(rows) * size_t(n);
+    const size_t nblk = total / 32;
+    int bad = 0;
+    float max_d_err = 0.0f, max_s_err = 0.0f, max_v_err = 0.0f;
+    double sum_abs_v = 0.0, sum_d = 0.0;
+    for (size_t b = 0; b < nblk; ++b) {
+        _Float16 dg{}, sg{}, dr{}, sr{};
+        std::memcpy(&dg, got.data() + b * 36, 2);
+        std::memcpy(&sg, got.data() + b * 36 + 2, 2);
+        std::memcpy(&dr, ref.data() + b * 36, 2);
+        std::memcpy(&sr, ref.data() + b * 36 + 2, 2);
+        const float dgf = float(dg), sgf = float(sg), drf = float(dr), srf = float(sr);
+        const float derr = std::abs(dgf - drf);
+        const float serr = std::abs(sgf - srf);
+        max_d_err = std::max(max_d_err, derr);
+        max_s_err = std::max(max_s_err, serr);
+        if (!std::isfinite(dgf) || !std::isfinite(sgf) ||
+            derr > rel_tol * (1.0f + std::abs(drf)) ||
+            serr > rel_tol * (1.0f + std::abs(srf)) + 2e-2f * std::max(dgf, drf)) {
+            ++bad;
+        }
+        const auto* qg = reinterpret_cast<const int8_t*>(got.data() + b * 36 + 4);
+        const auto* qr = reinterpret_cast<const int8_t*>(ref.data() + b * 36 + 4);
+        const float step = std::max(dgf, drf);
+        sum_d += double(step);
+        for (int j = 0; j < 32; ++j) {
+            const float vg = dgf * float(qg[j]);
+            const float vr = drf * float(qr[j]);
+            const float verr = std::abs(vg - vr);
+            max_v_err = std::max(max_v_err, verr);
+            sum_abs_v += double(verr);
+            if (!std::isfinite(vg) || verr > 1.05f * step + rel_tol * (1.0f + std::abs(vr))) {
+                ++bad;
+            }
+        }
+    }
+    const double mean_v_err = total ? (sum_abs_v / double(total)) : 0.0;
+    const double mean_d = nblk ? (sum_d / double(nblk)) : 0.0;
+    if (mean_d > 0.0 && mean_v_err > 0.25 * mean_d + 1e-4) ++bad;
+    if (bad > 0) {
+        std::printf("FAIL %s: %d mismatches (max_d=%g max_s=%g max_v=%g mean_v=%g mean_d=%g)\n",
+                    label, bad, max_d_err, max_s_err, max_v_err, mean_v_err, mean_d);
+    }
+    return bad;
+}
+
+static std::vector<unsigned char> make_tiled_quant_weights(int type, int ni, int n_ff, float seed_scale) {
+    const auto ty = ggml_type(type);
+    ggml_quantize_init(ty);
+    const int base_rows = std::min(n_ff, 256);
+    std::vector<float> wf(size_t(base_rows) * size_t(ni));
+    for (size_t i = 0; i < wf.size(); ++i) {
+        wf[i] = seed_scale * std::sin(float(i) * 0.29f + 0.13f * seed_scale);
+    }
+    std::vector<float> imp(size_t(ni), 1.0f);
+    const size_t base_bytes = k::native_mmvq_weight_bytes(type, ni, base_rows);
+    std::vector<unsigned char> base(base_bytes);
+    ggml_quantize_chunk(ty, wf.data(), base.data(), 0, base_rows, ni, imp.data());
+    if (n_ff == base_rows) return base;
+    const size_t row_b = base_bytes / size_t(base_rows);
+    std::vector<unsigned char> full(row_b * size_t(n_ff));
+    for (int r = 0; r < n_ff; ++r) {
+        const int src_r = (r * 37 + (r / base_rows) * 13) % base_rows;
+        std::memcpy(full.data() + size_t(r) * row_b, base.data() + size_t(src_r) * row_b, row_b);
+    }
+    return full;
+}
+
+static int test_fused_norm_and_dense_gu(g::Stream stream) {
+    int bad = 0;
+    const float eps = 1e-5f;
+    g::metal::set_optimize(true);
+    p::metal_detail::set_fused_norm_q8_for_test(-1);
+    p::metal_detail::set_dense_gu_swiglu_for_test(-1);
+
+    // 1. native_add_rms_norm_q8_1: no-op on zero shapes + bit-exact fallback when disabled / unoptimized
+    {
+        k::native_add_rms_norm_q8_1(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 1, eps, 256, stream);
+        k::native_add_rms_norm_q8_1(nullptr, nullptr, nullptr, nullptr, nullptr, 256, 0, eps, 256, stream);
+        p::metal_detail::add_rms_norm_half(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 1, eps, stream);
+        p::metal_detail::add_rms_norm_half(nullptr, nullptr, nullptr, nullptr, nullptr, 256, 0, eps, stream);
+
+        const int n = 2560, rows = 4;
+        auto x0 = values(size_t(rows) * n, 1.3f);
+        auto addv = values(size_t(rows) * n, 0.7f);
+        auto wv = values(size_t(n), 0.9f);
+        Buffer dadd(addv), dw(wv);
+        Buffer dx_ref(x0), dy_ref(size_t(rows) * n * 4), dq_ref(k::native_q8_1_bytes(n, rows));
+        p::axpy(dadd.as(), 1.0f, dx_ref.as(), n * rows, true, stream);
+        p::rms_norm(dx_ref.as(), dw.as(), dy_ref.as(), n, rows, eps, stream);
+        k::native_quantize_q8_1(dy_ref.as(), dq_ref.ptr, n, rows, stream);
+        ck(g::stream_synchronize(stream));
+        auto rx_ref = dx_ref.read(size_t(rows) * n);
+        auto ry_ref = dy_ref.read(size_t(rows) * n);
+        auto rq_ref = dq_ref.read<unsigned char>(k::native_q8_1_bytes(n, rows));
+
+        for (int mode : {0, 1}) {
+            if (mode == 0) {
+                g::metal::set_optimize(false);
+                p::metal_detail::set_fused_norm_q8_for_test(-1);
+            } else {
+                g::metal::set_optimize(true);
+                p::metal_detail::set_fused_norm_q8_for_test(0);
+            }
+            Buffer dx(x0), dy(size_t(rows) * n * 4), dq(k::native_q8_1_bytes(n, rows));
+            k::native_add_rms_norm_q8_1(dx.as(), dadd.as(), dw.as(), dy.as(), dq.ptr, n, rows, eps, 256, stream);
+            // Also verify q == nullptr on fallback skips quantize cleanly.
+            Buffer dx2(x0), dy2(size_t(rows) * n * 4);
+            k::native_add_rms_norm_q8_1(dx2.as(), dadd.as(), dw.as(), dy2.as(), nullptr, n, rows, eps, 256, stream);
+            ck(g::stream_synchronize(stream));
+            const char* lbl = (mode == 0) ? "norm_q8 fallback optimize=0" : "norm_q8 fallback env=0";
+            bad += compare(dx.read(rx_ref.size()), rx_ref, lbl, 0.0f);
+            bad += compare(dy.read(ry_ref.size()), ry_ref, lbl, 0.0f);
+            bad += compare(dy2.read(ry_ref.size()), ry_ref, "norm_q8 fallback q=null", 0.0f);
+            auto rq = dq.read<unsigned char>(rq_ref.size());
+            if (rq != rq_ref) {
+                std::printf("FAIL %s: q8 bytes differ from 3-kernel fallback\n", lbl);
+                ++bad;
+            }
+        }
+        g::metal::set_optimize(true);
+        p::metal_detail::set_fused_norm_q8_for_test(-1);
+    }
+
+    // 2. native_add_rms_norm_q8_1 fused parity across shapes (explicitly both with_add = false and true,
+    //    including even/prefill rows, non-power-of-2 SG count n=96, and nblocks=128->129 boundary n=4128)
+    {
+        const int ns[] = {32, 96, 128, 1024, 2560, 4096, 4128, 5120, 8192};
+        const int rlist[] = {1, 2, 7, 8, 64, 512};
+        int norm_checks = 0;
+        for (int n : ns) {
+            auto wv = values(size_t(n), 1.1f);
+            Buffer dw(wv);
+            for (int rows : rlist) {
+                auto x0 = values(size_t(rows) * n, 1.2f);
+                auto addv = values(size_t(rows) * n, 0.6f);
+                Buffer dadd(addv);
+                Buffer dy_ref(size_t(rows) * n * 4), dy_fus(size_t(rows) * n * 4);
+                Buffer dq_ref(k::native_q8_1_bytes(n, rows)), dq_fus(k::native_q8_1_bytes(n, rows));
+                for (bool with_add : {false, true}) {
+                    Buffer dx_ref(x0), dx_fus(x0);
+                    p::metal_detail::set_fused_norm_q8_for_test(0);
+                    k::native_add_rms_norm_q8_1(dx_ref.as(), with_add ? dadd.as() : nullptr, dw.as(),
+                                                dy_ref.as(), dq_ref.ptr, n, rows, eps, 256, stream);
+                    p::metal_detail::set_fused_norm_q8_for_test(1);
+                    k::native_add_rms_norm_q8_1(dx_fus.as(), with_add ? dadd.as() : nullptr, dw.as(),
+                                                dy_fus.as(), dq_fus.ptr, n, rows, eps, 256, stream);
+                    ck(g::stream_synchronize(stream));
+
+                    auto rx_r = dx_ref.read(size_t(rows) * n), rx_f = dx_fus.read(size_t(rows) * n);
+                    auto ry_r = dy_ref.read(size_t(rows) * n), ry_f = dy_fus.read(size_t(rows) * n);
+                    auto rq_r = dq_ref.read<unsigned char>(k::native_q8_1_bytes(n, rows));
+                    auto rq_f = dq_fus.read<unsigned char>(k::native_q8_1_bytes(n, rows));
+
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "norm_q8 n=%d r=%d add=%d", n, rows, int(with_add));
+                    int lbad = 0;
+                    for (size_t i = 0; i < rx_r.size(); ++i) {
+                        if (rx_f[i] != rx_r[i]) { ++lbad; break; }
+                    }
+                    if (lbad) { std::printf("FAIL %s: x mismatch\n", lbl); bad += lbad; }
+                    float max_y = 0.0f;
+                    int ybad = 0;
+                    for (size_t i = 0; i < ry_r.size(); ++i) {
+                        const float d = std::abs(ry_f[i] - ry_r[i]);
+                        max_y = std::max(max_y, d);
+                        if (!std::isfinite(ry_f[i]) || d > 2e-5f * (1.0f + std::abs(ry_r[i]))) ++ybad;
+                    }
+                    if (ybad) {
+                        std::printf("FAIL %s: y %d mismatches max=%g\n", lbl, ybad, max_y);
+                        bad += ybad;
+                    }
+                    bad += compare_q8_1_parity(rq_f, rq_r, n, rows, lbl, 2e-3f);
+                    ++norm_checks;
+                }
+            }
+        }
+        p::metal_detail::set_fused_norm_q8_for_test(-1);
+        std::printf("native_add_rms_norm_q8_1 grid parity: %d shape/add configs checked\n", norm_checks);
+    }
+
+    // 3. Pointer combinations (add/w/y/q null vs non-null, x == y, add == x) + upfront validation without mutating x
+    {
+        for (int n : {2560, 4128, 5120}) {
+            const int rows = 7;
+            auto x0 = values(size_t(rows) * n, 1.4f);
+            auto addv = values(size_t(rows) * n, 0.5f);
+            auto wv = values(size_t(n), 0.85f);
+            Buffer dadd(addv), dw(wv);
+            for (bool with_add : {false, true}) {
+                for (bool with_w : {true, false}) {
+                    Buffer dx_ref(x0), dy_ref(size_t(rows) * n * 4), dq_ref(k::native_q8_1_bytes(n, rows));
+                    p::metal_detail::set_fused_norm_q8_for_test(0);
+                    k::native_add_rms_norm_q8_1(dx_ref.as(), with_add ? dadd.as() : nullptr,
+                                                with_w ? dw.as() : nullptr,
+                                                dy_ref.as(), dq_ref.ptr, n, rows, eps, 256, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto rx_ref = dx_ref.read(size_t(rows) * n);
+                    auto ry_ref = dy_ref.read(size_t(rows) * n);
+                    auto rq_ref = dq_ref.read<unsigned char>(k::native_q8_1_bytes(n, rows));
+
+                    p::metal_detail::set_fused_norm_q8_for_test(1);
+                    // y == nullptr, q != nullptr
+                    {
+                        Buffer dx(x0), dq(k::native_q8_1_bytes(n, rows));
+                        k::native_add_rms_norm_q8_1(dx.as(), with_add ? dadd.as() : nullptr,
+                                                    with_w ? dw.as() : nullptr,
+                                                    nullptr, dq.ptr, n, rows, eps, 256, stream);
+                        ck(g::stream_synchronize(stream));
+                        char lbl[96];
+                        std::snprintf(lbl, sizeof(lbl), "norm_q8 y=null n=%d add=%d w=%d", n, int(with_add), int(with_w));
+                        bad += compare(dx.read(rx_ref.size()), rx_ref, lbl, 0.0f);
+                        bad += compare_q8_1_parity(dq.read<unsigned char>(rq_ref.size()), rq_ref, n, rows, lbl, 2e-3f);
+                    }
+                    // y != nullptr, q == nullptr
+                    {
+                        Buffer dx(x0), dy(size_t(rows) * n * 4);
+                        k::native_add_rms_norm_q8_1(dx.as(), with_add ? dadd.as() : nullptr,
+                                                    with_w ? dw.as() : nullptr,
+                                                    dy.as(), nullptr, n, rows, eps, 256, stream);
+                        ck(g::stream_synchronize(stream));
+                        char lbl[96];
+                        std::snprintf(lbl, sizeof(lbl), "norm_q8 q=null n=%d add=%d w=%d", n, int(with_add), int(with_w));
+                        bad += compare(dx.read(rx_ref.size()), rx_ref, lbl, 0.0f);
+                        bad += compare(dy.read(ry_ref.size()), ry_ref, lbl, 2e-5f);
+                    }
+                    // x == y aliasing!
+                    {
+                        Buffer dx(x0), dq(k::native_q8_1_bytes(n, rows));
+                        k::native_add_rms_norm_q8_1(dx.as(), with_add ? dadd.as() : nullptr,
+                                                    with_w ? dw.as() : nullptr,
+                                                    dx.as(), dq.ptr, n, rows, eps, 256, stream);
+                        ck(g::stream_synchronize(stream));
+                        char lbl[96];
+                        std::snprintf(lbl, sizeof(lbl), "norm_q8 x==y n=%d add=%d w=%d", n, int(with_add), int(with_w));
+                        bad += compare(dx.read(ry_ref.size()), ry_ref, lbl, 2e-5f);
+                        bad += compare_q8_1_parity(dq.read<unsigned char>(rq_ref.size()), rq_ref, n, rows, lbl, 2e-3f);
+                    }
+                }
+            }
+            // add == x aliasing (x += x, then RMS norm + Q8_1)
+            {
+                Buffer dx_ref(x0), dy_ref(size_t(rows) * n * 4), dq_ref(k::native_q8_1_bytes(n, rows));
+                Buffer dx_fus(x0), dy_fus(size_t(rows) * n * 4), dq_fus(k::native_q8_1_bytes(n, rows));
+                p::metal_detail::set_fused_norm_q8_for_test(0);
+                k::native_add_rms_norm_q8_1(dx_ref.as(), dx_ref.as(), dw.as(), dy_ref.as(), dq_ref.ptr, n, rows, eps, 256, stream);
+                p::metal_detail::set_fused_norm_q8_for_test(1);
+                k::native_add_rms_norm_q8_1(dx_fus.as(), dx_fus.as(), dw.as(), dy_fus.as(), dq_fus.ptr, n, rows, eps, 256, stream);
+                ck(g::stream_synchronize(stream));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "norm_q8 add==x n=%d", n);
+                bad += compare(dx_fus.read(x0.size()), dx_ref.read(x0.size()), lbl, 0.0f);
+                bad += compare(dy_fus.read(x0.size()), dy_ref.read(x0.size()), lbl, 2e-5f);
+                bad += compare_q8_1_parity(dq_fus.read<unsigned char>(k::native_q8_1_bytes(n, rows)),
+                                           dq_ref.read<unsigned char>(k::native_q8_1_bytes(n, rows)), n, rows, lbl, 2e-3f);
+            }
+        }
+        // Upfront validation: invalid calls must throw std::invalid_argument BEFORE mutating x
+        {
+            auto expect_throw_no_mutate = [&](const char* lbl, Buffer& dx, const std::vector<float>& orig, auto&& fn) {
+                bool threw = false;
+                try { fn(); } catch (const std::invalid_argument&) { threw = true; }
+                ck(g::stream_synchronize(stream));
+                if (!threw) { std::printf("FAIL %s: did not throw std::invalid_argument\n", lbl); ++bad; }
+                if (dx.read(orig.size()) != orig) { std::printf("FAIL %s: mutated x before throwing\n", lbl); ++bad; }
+            };
+            const int bad_n = 40, rows = 3;
+            auto x0 = values(size_t(rows) * bad_n, 1.2f);
+            auto addv = values(size_t(rows) * bad_n, 0.5f);
+            auto wv = values(size_t(bad_n), 0.9f);
+            Buffer dx(x0), dadd(addv), dw(wv), dy(size_t(rows) * bad_n * 4), dq(256);
+            expect_throw_no_mutate("norm_q8 n%32!=0 with q", dx, x0, [&] {
+                k::native_add_rms_norm_q8_1(dx.as(), dadd.as(), dw.as(), dy.as(), dq.ptr, bad_n, rows, eps, 256, stream);
+            });
+            // null x
+            {
+                bool threw = false;
+                try {
+                    k::native_add_rms_norm_q8_1(nullptr, dadd.as(), dw.as(), dy.as(), dq.ptr, 64, rows, eps, 256, stream);
+                } catch (const std::invalid_argument&) { threw = true; }
+                if (!threw) { std::printf("FAIL norm_q8 null x: did not throw\n"); ++bad; }
+            }
+            // fallback (toggle=0 and optimize=0) with y==nullptr && q!=nullptr must throw BEFORE axpy mutates x
+            const int gn = 64;
+            auto gx0 = values(size_t(rows) * gn, 1.3f), gadd = values(size_t(rows) * gn, 0.4f), gw = values(size_t(gn), 0.9f);
+            Buffer gdx(gx0), gdadd(gadd), gdw(gw), gdq(k::native_q8_1_bytes(gn, rows));
+            p::metal_detail::set_fused_norm_q8_for_test(0);
+            expect_throw_no_mutate("norm_q8 fallback env=0 y=null q!=null", gdx, gx0, [&] {
+                k::native_add_rms_norm_q8_1(gdx.as(), gdadd.as(), gdw.as(), nullptr, gdq.ptr, gn, rows, eps, 256, stream);
+            });
+            p::metal_detail::set_fused_norm_q8_for_test(-1);
+            g::metal::set_optimize(false);
+            expect_throw_no_mutate("norm_q8 fallback opt=0 y=null q!=null", gdx, gx0, [&] {
+                k::native_add_rms_norm_q8_1(gdx.as(), gdadd.as(), gdw.as(), nullptr, gdq.ptr, gn, rows, eps, 256, stream);
+            });
+            g::metal::set_optimize(true);
+        }
+        p::metal_detail::set_fused_norm_q8_for_test(-1);
+    }
+
+    // 4. Graph capture RAW/WAR/WAW chain for native_add_rms_norm_q8_1:
+    //    axpy (upstream producer) -> native_add_rms_norm_q8_1 (normal + x==y) -> native_mmvq (downstream consumer)
+    {
+        for (int n : {2560, 5120}) {
+            const int rows = 4, no = 64;
+            auto x_a = values(size_t(rows) * n, 1.1f);
+            auto x_b = values(size_t(rows) * n, 1.7f);
+            auto deltav = values(size_t(rows) * n, 0.25f);
+            auto addv = values(size_t(rows) * n, 0.4f);
+            auto wv = values(size_t(n), 0.95f);
+            auto wmm_b = make_tiled_quant_weights(GGML_TYPE_Q4_K, n, no, 0.35f);
+            Buffer dwmm(wmm_b.size()); dwmm.put(wmm_b.data(), wmm_b.size());
+            Buffer dx(x_a), ddelta(deltav), dadd(addv), dw(wv);
+            Buffer dy(size_t(rows) * n * 4), dq(k::native_q8_1_bytes(n, rows)), dout(size_t(rows) * no * 4);
+            Buffer dx_alias(x_a), dq_alias(k::native_q8_1_bytes(n, rows)), dout_alias(size_t(rows) * no * 4);
+
+            p::metal_detail::set_fused_norm_q8_for_test(1);
+            ck(g::begin_capture(stream));
+            p::axpy(ddelta.as(), 1.0f, dx.as(), n * rows, true, stream);
+            k::native_add_rms_norm_q8_1(dx.as(), dadd.as(), dw.as(), dy.as(), dq.ptr, n, rows, eps, 256, stream);
+            k::native_mmvq(GGML_TYPE_Q4_K, dwmm.ptr, dq.ptr, dout.as(), n, no, rows, stream);
+            p::axpy(ddelta.as(), 1.0f, dx_alias.as(), n * rows, true, stream);
+            k::native_add_rms_norm_q8_1(dx_alias.as(), dadd.as(), dw.as(), dx_alias.as(), dq_alias.ptr, n, rows, eps, 256, stream);
+            k::native_mmvq(GGML_TYPE_Q4_K, dwmm.ptr, dq_alias.ptr, dout_alias.as(), n, no, rows, stream);
+            g::Graph gr = nullptr;
+            ck(g::end_capture(stream, &gr));
+            p::metal_detail::set_fused_norm_q8_for_test(-1);
+            g::GraphExec ex = nullptr;
+            ck(g::graph_instantiate(&ex, gr));
+            g::graph_destroy(gr);
+
+            for (int run = 0; run < 2; ++run) {
+                const auto& xin = (run == 0) ? x_a : x_b;
+                dx.put(xin.data(), xin.size() * 4);
+                dx_alias.put(xin.data(), xin.size() * 4);
+                ck(g::graph_launch(ex, stream));
+                ck(g::stream_synchronize(stream));
+
+                Buffer rx(xin), ry(size_t(rows) * n * 4), rq(k::native_q8_1_bytes(n, rows)), rout(size_t(rows) * no * 4);
+                p::axpy(ddelta.as(), 1.0f, rx.as(), n * rows, true, stream);
+                p::metal_detail::set_fused_norm_q8_for_test(0);
+                k::native_add_rms_norm_q8_1(rx.as(), dadd.as(), dw.as(), ry.as(), rq.ptr, n, rows, eps, 256, stream);
+                p::metal_detail::set_fused_norm_q8_for_test(-1);
+                k::native_mmvq(GGML_TYPE_Q4_K, dwmm.ptr, rq.ptr, rout.as(), n, no, rows, stream);
+                ck(g::stream_synchronize(stream));
+
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "norm_q8 graph chain n=%d run=%d", n, run);
+                bad += compare(dx.read(xin.size()), rx.read(xin.size()), lbl, 0.0f);
+                bad += compare(dy.read(xin.size()), ry.read(xin.size()), lbl, 2e-5f);
+                bad += compare_q8_1_parity(dq.read<unsigned char>(k::native_q8_1_bytes(n, rows)),
+                                           rq.read<unsigned char>(k::native_q8_1_bytes(n, rows)), n, rows, lbl, 2e-3f);
+                auto rout_v = rout.read(size_t(rows) * no);
+                bad += compare(dout.read(rout_v.size()), rout_v, "norm_q8 graph mmvq", 2e-3f);
+                bad += compare(dx_alias.read(xin.size()), ry.read(xin.size()), "norm_q8 graph x==y", 2e-5f);
+                bad += compare_q8_1_parity(dq_alias.read<unsigned char>(k::native_q8_1_bytes(n, rows)),
+                                           rq.read<unsigned char>(k::native_q8_1_bytes(n, rows)), n, rows, "norm_q8 graph x==y", 2e-3f);
+                bad += compare(dout_alias.read(rout_v.size()), rout_v, "norm_q8 graph x==y mmvq", 2e-3f);
+            }
+            ck(g::graph_exec_destroy(ex));
+        }
+    }
+
+    // 5. add_rms_norm_half vs axpy + rms_norm + to_half across n={2560, 4096, 5120}, rows={1, 64, 512}
+    //    plus x==y aliasing, w==nullptr, graph capture, and upfront validation without mutating x
+    {
+        int half_checks = 0;
+        for (int n : {2560, 4096, 5120}) {
+            auto wv = values(size_t(n), 0.9f);
+            Buffer dw(wv);
+            for (int rows : {1, 64, 512}) {
+                for (bool with_add : {false, true}) {
+                    auto x0 = values(size_t(rows) * n, 1.25f);
+                    auto addv = values(size_t(rows) * n, 0.55f);
+                    Buffer dx_ref(x0), dx_fus(x0), dadd(addv);
+                    Buffer dy_ref(size_t(rows) * n * 4), dy_fus(size_t(rows) * n * 4);
+                    Buffer dh_ref(size_t(rows) * n * 2), dh_fus(size_t(rows) * n * 2);
+
+                    if (with_add) p::axpy(dadd.as(), 1.0f, dx_ref.as(), n * rows, true, stream);
+                    p::rms_norm(dx_ref.as(), dw.as(), dy_ref.as(), n, rows, eps, stream);
+                    p::metal_detail::to_half(dy_ref.as(), dh_ref.ptr, n, n, rows, stream);
+
+                    p::metal_detail::set_fused_norm_q8_for_test(1);
+                    p::metal_detail::add_rms_norm_half(dx_fus.as(), with_add ? dadd.as() : nullptr,
+                                                       dw.as(), dy_fus.as(), dh_fus.ptr, n, rows, eps, stream);
+                    p::metal_detail::set_fused_norm_q8_for_test(-1);
+                    ck(g::stream_synchronize(stream));
+
+                    auto h_r = dh_ref.read<_Float16>(size_t(rows) * n);
+                    auto h_f = dh_fus.read<_Float16>(size_t(rows) * n);
+                    auto y_r = dy_ref.read(size_t(rows) * n);
+                    auto y_f = dy_fus.read(size_t(rows) * n);
+                    float max_h = 0.0f;
+                    int hbad = 0;
+                    for (size_t i = 0; i < h_r.size(); ++i) {
+                        const float d = std::abs(float(h_f[i]) - float(h_r[i]));
+                        max_h = std::max(max_h, d);
+                        if (!std::isfinite(float(h_f[i])) || d > 2e-3f * (1.0f + std::abs(float(h_r[i])))) ++hbad;
+                    }
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "add_rms_norm_half n=%d r=%d add=%d", n, rows, int(with_add));
+                    if (hbad) {
+                        std::printf("FAIL %s: half %d mismatches max=%g\n", lbl, hbad, max_h);
+                        bad += hbad;
+                    }
+                    int ybad = 0;
+                    for (size_t i = 0; i < y_r.size(); ++i) {
+                        if (std::abs(y_f[i] - y_r[i]) > 2e-5f * (1.0f + std::abs(y_r[i]))) ++ybad;
+                    }
+                    if (ybad) { std::printf("FAIL %s: y %d mismatches\n", lbl, ybad); bad += ybad; }
+                    if (with_add) {
+                        auto x_r = dx_ref.read(size_t(rows) * n);
+                        auto x_f = dx_fus.read(size_t(rows) * n);
+                        if (x_r != x_f) { std::printf("FAIL %s: x mismatch\n", lbl); ++bad; }
+                    }
+                    ++half_checks;
+                }
+            }
+        }
+        // x == y aliasing, w == nullptr, and !optimize() fallback for add_rms_norm_half
+        for (int n : {2560, 5120}) {
+            const int rows = 8;
+            auto x0 = values(size_t(rows) * n, 1.1f), addv = values(size_t(rows) * n, 0.3f), wv = values(size_t(n), 0.9f);
+            Buffer dadd(addv), dw(wv);
+            for (bool with_add : {false, true}) {
+                for (bool with_w : {true, false}) {
+                    Buffer dx_ref(x0), dy_ref(size_t(rows) * n * 4), dh_ref(size_t(rows) * n * 2);
+                    g::metal::set_optimize(false);
+                    p::metal_detail::add_rms_norm_half(dx_ref.as(), with_add ? dadd.as() : nullptr,
+                                                       with_w ? dw.as() : nullptr,
+                                                       dy_ref.as(), dh_ref.ptr, n, rows, eps, stream);
+                    g::metal::set_optimize(true);
+
+                    Buffer dx_alias(x0), dh_alias(size_t(rows) * n * 2);
+                    p::metal_detail::set_fused_norm_q8_for_test(1);
+                    p::metal_detail::add_rms_norm_half(dx_alias.as(), with_add ? dadd.as() : nullptr,
+                                                       with_w ? dw.as() : nullptr,
+                                                       dx_alias.as(), dh_alias.ptr, n, rows, eps, stream);
+                    p::metal_detail::set_fused_norm_q8_for_test(-1);
+                    ck(g::stream_synchronize(stream));
+
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "add_rms_norm_half x==y n=%d add=%d w=%d", n, int(with_add), int(with_w));
+                    bad += compare(dx_alias.read(x0.size()), dy_ref.read(x0.size()), lbl, 2e-5f);
+                    auto hr = dh_ref.read<_Float16>(x0.size()), hf = dh_alias.read<_Float16>(x0.size());
+                    int hbad = 0;
+                    for (size_t i = 0; i < hr.size(); ++i)
+                        if (std::abs(float(hf[i]) - float(hr[i])) > 2e-3f * (1.0f + std::abs(float(hr[i])))) ++hbad;
+                    if (hbad) { std::printf("FAIL %s: half %d mismatches\n", lbl, hbad); bad += hbad; }
+                }
+            }
+        }
+        // Graph capture for add_rms_norm_half (upstream axpy -> add_rms_norm_half)
+        {
+            const int n = 2560, rows = 8;
+            auto xa = values(size_t(rows) * n, 1.0f), xb = values(size_t(rows) * n, 1.6f);
+            auto deltav = values(size_t(rows) * n, 0.2f), addv = values(size_t(rows) * n, 0.45f), wv = values(size_t(n), 0.9f);
+            Buffer dx(xa), ddelta(deltav), dadd(addv), dw(wv), dy(size_t(rows) * n * 4), dh(size_t(rows) * n * 2);
+            p::metal_detail::set_fused_norm_q8_for_test(1);
+            ck(g::begin_capture(stream));
+            p::axpy(ddelta.as(), 1.0f, dx.as(), n * rows, true, stream);
+            p::metal_detail::add_rms_norm_half(dx.as(), dadd.as(), dw.as(), dy.as(), dh.ptr, n, rows, eps, stream);
+            g::Graph gr = nullptr;
+            ck(g::end_capture(stream, &gr));
+            p::metal_detail::set_fused_norm_q8_for_test(-1);
+            g::GraphExec ex = nullptr;
+            ck(g::graph_instantiate(&ex, gr));
+            g::graph_destroy(gr);
+            for (int run = 0; run < 2; ++run) {
+                const auto& xin = (run == 0) ? xa : xb;
+                dx.put(xin.data(), xin.size() * 4);
+                ck(g::graph_launch(ex, stream));
+                Buffer rx(xin), ry(size_t(rows) * n * 4), rh(size_t(rows) * n * 2);
+                p::axpy(ddelta.as(), 1.0f, rx.as(), n * rows, true, stream);
+                p::metal_detail::set_fused_norm_q8_for_test(0);
+                p::metal_detail::add_rms_norm_half(rx.as(), dadd.as(), dw.as(), ry.as(), rh.ptr, n, rows, eps, stream);
+                p::metal_detail::set_fused_norm_q8_for_test(-1);
+                ck(g::stream_synchronize(stream));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "add_rms_norm_half graph run=%d", run);
+                bad += compare(dx.read(xin.size()), rx.read(xin.size()), lbl, 0.0f);
+                bad += compare(dy.read(xin.size()), ry.read(xin.size()), lbl, 2e-5f);
+                auto hr = rh.read<_Float16>(xin.size()), hf = dh.read<_Float16>(xin.size());
+                int hbad = 0;
+                for (size_t i = 0; i < hr.size(); ++i)
+                    if (std::abs(float(hf[i]) - float(hr[i])) > 2e-3f * (1.0f + std::abs(float(hr[i])))) ++hbad;
+                if (hbad) { std::printf("FAIL %s: half %d mismatches\n", lbl, hbad); bad += hbad; }
+            }
+            ck(g::graph_exec_destroy(ex));
+        }
+        // Upfront validation for add_rms_norm_half: throws BEFORE mutating x on n%4!=0, y==nullptr (both paths), null x
+        {
+            auto expect_throw_no_mutate = [&](const char* lbl, Buffer& dx, const std::vector<float>& orig, auto&& fn) {
+                bool threw = false;
+                try { fn(); } catch (const std::invalid_argument&) { threw = true; }
+                ck(g::stream_synchronize(stream));
+                if (!threw) { std::printf("FAIL %s: did not throw std::invalid_argument\n", lbl); ++bad; }
+                if (dx.read(orig.size()) != orig) { std::printf("FAIL %s: mutated x before throwing\n", lbl); ++bad; }
+            };
+            const int rows = 3;
+            for (int bad_n : {2, 34}) {
+                auto x0 = values(size_t(rows) * bad_n, 1.1f), addv = values(size_t(rows) * bad_n, 0.5f), wv = values(size_t(bad_n), 0.9f);
+                Buffer dx(x0), dadd(addv), dw(wv), dy(size_t(rows) * bad_n * 4), dh(size_t(rows) * bad_n * 2);
+                expect_throw_no_mutate("add_rms_norm_half n%4!=0", dx, x0, [&] {
+                    p::metal_detail::add_rms_norm_half(dx.as(), dadd.as(), dw.as(), dy.as(), dh.ptr, bad_n, rows, eps, stream);
+                });
+            }
+            const int gn = 64;
+            auto gx0 = values(size_t(rows) * gn, 1.2f), gadd = values(size_t(rows) * gn, 0.4f), gw = values(size_t(gn), 0.9f);
+            Buffer gdx(gx0), gdadd(gadd), gdw(gw), gdh(size_t(rows) * gn * 2);
+            for (int fused_mode : {1, 0}) {
+                p::metal_detail::set_fused_norm_q8_for_test(fused_mode);
+                expect_throw_no_mutate(fused_mode ? "add_rms_norm_half fused y=null" : "add_rms_norm_half fallback y=null",
+                                       gdx, gx0, [&] {
+                    p::metal_detail::add_rms_norm_half(gdx.as(), gdadd.as(), gdw.as(), nullptr, gdh.ptr, gn, rows, eps, stream);
+                });
+            }
+            p::metal_detail::set_fused_norm_q8_for_test(-1);
+            bool threw_null_x = false;
+            try {
+                p::metal_detail::add_rms_norm_half(nullptr, gdadd.as(), gdw.as(), gdx.as(), gdh.ptr, gn, rows, eps, stream);
+            } catch (const std::invalid_argument&) { threw_null_x = true; }
+            if (!threw_null_x) { std::printf("FAIL add_rms_norm_half null x: did not throw\n"); ++bad; }
+        }
+        std::printf("add_rms_norm_half parity: %d configs + aliasing/graph/validation checked\n", half_checks);
+    }
+
+    // 6. dense_gu_swiglu_q8 gate checks + parity across Q4_K(12), Q5_K(13), Q6_K(14), Q8_0(8)
+    {
+        // Negative capability checks
+        if (p::metal_detail::dense_gu_swiglu_q8_supported(2, 256, 32, 1) ||
+            p::metal_detail::dense_gu_swiglu_q8_supported(23, 256, 32, 1) ||
+            p::metal_detail::dense_gu_swiglu_q8_supported(12, 256, 32, 0) ||
+            p::metal_detail::dense_gu_swiglu_q8_supported(12, 256, 32, 9) ||
+            p::metal_detail::dense_gu_swiglu_q8_supported(12, 128, 32, 1) ||
+            p::metal_detail::dense_gu_swiglu_q8_supported(12, 256, 16, 1)) {
+            std::printf("FAIL: dense_gu_swiglu_q8_supported accepted invalid shape/type\n");
+            ++bad;
+        }
+        g::metal::set_optimize(false);
+        if (p::metal_detail::dense_gu_swiglu_q8_supported(12, 256, 32, 1)) {
+            std::printf("FAIL: dense_gu_swiglu_q8_supported true with optimize=false\n");
+            ++bad;
+        }
+        g::metal::set_optimize(true);
+        p::metal_detail::set_dense_gu_swiglu_for_test(0);
+        if (p::metal_detail::dense_gu_swiglu_q8_supported(12, 256, 32, 1)) {
+            std::printf("FAIL: dense_gu_swiglu_q8_supported true with toggle=0\n");
+            ++bad;
+        }
+        p::metal_detail::set_dense_gu_swiglu_for_test(1);
+
+        struct ShapeCase { int ni, n_ff; std::vector<int> rows; };
+        const std::vector<ShapeCase> cases = {
+            {256,  32,    {1, 2, 3, 4, 5, 6, 7, 8}},
+            {2560, 256,   {1, 2, 3, 4, 5, 6, 7, 8}},
+            {4096, 1024,  {1, 2, 3, 5, 8}},
+            {2560, 10496, {1, 2, 4, 7, 8}},
+        };
+        int gu_checks = 0;
+        for (int type : {12, 13, 14, 8}) {
+            const char* tname = ggml_type_name(ggml_type(type));
+            for (const auto& sc : cases) {
+                auto wg_bytes = make_tiled_quant_weights(type, sc.ni, sc.n_ff, 0.35f);
+                auto wu_bytes = make_tiled_quant_weights(type, sc.ni, sc.n_ff, 0.55f);
+                Buffer dwg(wg_bytes.size()), dwu(wu_bytes.size());
+                dwg.put(wg_bytes.data(), wg_bytes.size());
+                dwu.put(wu_bytes.data(), wu_bytes.size());
+
+                const int max_r = 8;
+                auto x_all = values(size_t(max_r) * sc.ni, 0.5f);
+                Buffer dx_all(x_all), dqx_all(k::native_q8_1_bytes(sc.ni, max_r));
+                k::native_quantize_q8_1(dx_all.as(), dqx_all.ptr, sc.ni, max_r, stream);
+
+                Buffer dg(size_t(max_r) * sc.n_ff * 4), du(size_t(max_r) * sc.n_ff * 4);
+                Buffer dq_ref(k::native_q8_1_bytes(sc.n_ff, max_r));
+                Buffer dq_fus(k::native_q8_1_bytes(sc.n_ff, max_r));
+
+                for (int rows : sc.rows) {
+                    k::native_mmvq(type, dwg.ptr, dqx_all.ptr, dg.as(), sc.ni, sc.n_ff, rows, stream);
+                    k::native_mmvq(type, dwu.ptr, dqx_all.ptr, du.as(), sc.ni, sc.n_ff, rows, stream);
+                    k::native_swiglu_quantize_q8_1(dg.as(), du.as(), dq_ref.ptr, sc.n_ff, rows, stream);
+
+                    const bool ok = p::metal_detail::dense_gu_swiglu_q8(
+                        type, dwg.ptr, dwu.ptr, dqx_all.ptr, dq_fus.ptr, rows, sc.ni, sc.n_ff, stream);
+                    if (!ok) {
+                        std::printf("FAIL dense_gu_swiglu_q8 returned false for %s ni=%d n_ff=%d r=%d\n",
+                                    tname, sc.ni, sc.n_ff, rows);
+                        ++bad;
+                        continue;
+                    }
+                    ck(g::stream_synchronize(stream));
+                    const size_t qb = k::native_q8_1_bytes(sc.n_ff, rows);
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "dense_gu_swiglu_q8 %s ni=%d n_ff=%d r=%d",
+                                  tname, sc.ni, sc.n_ff, rows);
+                    bad += compare_q8_1_parity(dq_fus.read<unsigned char>(qb),
+                                               dq_ref.read<unsigned char>(qb),
+                                               sc.n_ff, rows, lbl, 3e-3f);
+                    ++gu_checks;
+                }
+            }
+
+            // Graph capture RAW/WAR/WAW chain for each type at rows = 1, 4, 8:
+            // native_quantize_q8_1 (upstream producer) -> dense_gu_swiglu_q8 -> native_mmvq (downstream consumer)
+            {
+                const int gni = 2560, gff = 256, gdown = 64;
+                auto wg_b = make_tiled_quant_weights(type, gni, gff, 0.4f);
+                auto wu_b = make_tiled_quant_weights(type, gni, gff, 0.6f);
+                auto wd_b = make_tiled_quant_weights(type, gff, gdown, 0.35f);
+                Buffer dwg(wg_b.size()), dwu(wu_b.size()), dwd(wd_b.size());
+                dwg.put(wg_b.data(), wg_b.size());
+                dwu.put(wu_b.data(), wu_b.size());
+                dwd.put(wd_b.data(), wd_b.size());
+                for (int rows : {1, 4, 8}) {
+                    auto xa = values(size_t(rows) * gni, 0.45f);
+                    auto xb = values(size_t(rows) * gni, 0.75f);
+                    Buffer dx(xa), dqx(k::native_q8_1_bytes(gni, rows));
+                    Buffer dq_fus(k::native_q8_1_bytes(gff, rows)), dout_fus(size_t(rows) * gdown * 4);
+                    Buffer dg(size_t(rows) * gff * 4), du(size_t(rows) * gff * 4);
+                    Buffer dq_ref(k::native_q8_1_bytes(gff, rows)), dout_ref(size_t(rows) * gdown * 4);
+
+                    ck(g::begin_capture(stream));
+                    k::native_quantize_q8_1(dx.as(), dqx.ptr, gni, rows, stream);
+                    if (!p::metal_detail::dense_gu_swiglu_q8(type, dwg.ptr, dwu.ptr, dqx.ptr, dq_fus.ptr,
+                                                             rows, gni, gff, stream)) {
+                        std::printf("FAIL dense_gu_swiglu_q8 graph returned false %s r=%d\n", tname, rows);
+                        ++bad;
+                    }
+                    k::native_mmvq(type, dwd.ptr, dq_fus.ptr, dout_fus.as(), gff, gdown, rows, stream);
+                    g::Graph gr = nullptr;
+                    ck(g::end_capture(stream, &gr));
+                    g::GraphExec ex = nullptr;
+                    ck(g::graph_instantiate(&ex, gr));
+                    g::graph_destroy(gr);
+
+                    for (int run = 0; run < 2; ++run) {
+                        const auto& xin = (run == 0) ? xa : xb;
+                        dx.put(xin.data(), xin.size() * 4);
+                        ck(g::graph_launch(ex, stream));
+                        k::native_mmvq(type, dwg.ptr, dqx.ptr, dg.as(), gni, gff, rows, stream);
+                        k::native_mmvq(type, dwu.ptr, dqx.ptr, du.as(), gni, gff, rows, stream);
+                        k::native_swiglu_quantize_q8_1(dg.as(), du.as(), dq_ref.ptr, gff, rows, stream);
+                        k::native_mmvq(type, dwd.ptr, dq_ref.ptr, dout_ref.as(), gff, gdown, rows, stream);
+                        ck(g::stream_synchronize(stream));
+                        const size_t qb = k::native_q8_1_bytes(gff, rows);
+                        char lbl[128];
+                        std::snprintf(lbl, sizeof(lbl), "dense_gu_swiglu_q8 graph chain %s r=%d run=%d", tname, rows, run);
+                        bad += compare_q8_1_parity(dq_fus.read<unsigned char>(qb),
+                                                   dq_ref.read<unsigned char>(qb),
+                                                   gff, rows, lbl, 3e-3f);
+                        bad += compare(dout_fus.read(size_t(rows) * gdown),
+                                       dout_ref.read(size_t(rows) * gdown), lbl, 5e-3f);
+                    }
+                    ck(g::graph_exec_destroy(ex));
+                }
+            }
+
+            // Edge cases for dense_gu_swiglu_q8:
+            // (a) extreme negative gate (g < -90, zero NaN under MathModeSafe),
+            // (b) all-zero input x,
+            // (c) poisoned tail rows past rows < 8 (zero OOB writes)
+            {
+                const int eni = 256, eff = 64;
+                const auto ty = ggml_type(type);
+                ggml_quantize_init(ty);
+                std::vector<float> imp(size_t(eni), 1.0f);
+                std::vector<float> wg_neg(size_t(eff) * eni, -2.0f);
+                std::vector<float> wu_pos(size_t(eff) * eni,  1.5f);
+                const size_t wb = k::native_mmvq_weight_bytes(type, eni, eff);
+                std::vector<unsigned char> wg_q(wb), wu_q(wb);
+                ggml_quantize_chunk(ty, wg_neg.data(), wg_q.data(), 0, eff, eni, imp.data());
+                ggml_quantize_chunk(ty, wu_pos.data(), wu_q.data(), 0, eff, eni, imp.data());
+                Buffer dwg(wb), dwu(wb);
+                dwg.put(wg_q.data(), wb);
+                dwu.put(wu_q.data(), wb);
+
+                // (a) Extreme negative gate (g ~ -768 < -90) -> exact 0 Q8_1 output, zero NaN/Inf
+                std::vector<float> x_pos(size_t(4) * eni, 1.5f);
+                Buffer dx_pos(x_pos), dqx_pos(k::native_q8_1_bytes(eni, 4));
+                k::native_quantize_q8_1(dx_pos.as(), dqx_pos.ptr, eni, 4, stream);
+                for (int rows : {1, 4}) {
+                    const size_t qb = k::native_q8_1_bytes(eff, rows);
+                    Buffer dq_out(qb);
+                    if (!p::metal_detail::dense_gu_swiglu_q8(type, dwg.ptr, dwu.ptr, dqx_pos.ptr, dq_out.ptr,
+                                                             rows, eni, eff, stream)) {
+                        std::printf("FAIL dense_gu_swiglu_q8 neg-gate false %s r=%d\n", tname, rows);
+                        ++bad;
+                    }
+                    ck(g::stream_synchronize(stream));
+                    auto out_b = dq_out.read<unsigned char>(qb);
+                    const size_t nblk = size_t(rows) * size_t(eff / 32);
+                    int ebad = 0;
+                    for (size_t b = 0; b < nblk; ++b) {
+                        _Float16 d{}, s{};
+                        std::memcpy(&d, out_b.data() + b * 36, 2);
+                        std::memcpy(&s, out_b.data() + b * 36 + 2, 2);
+                        if (!std::isfinite(float(d)) || !std::isfinite(float(s)) || float(d) != 0.0f || float(s) != 0.0f)
+                            ++ebad;
+                        for (int j = 0; j < 32; ++j) if (out_b[b * 36 + 4 + size_t(j)] != 0) ++ebad;
+                    }
+                    if (ebad) {
+                        std::printf("FAIL dense_gu_swiglu_q8 neg-gate %s r=%d: %d non-zero/NaN bytes\n", tname, rows, ebad);
+                        bad += ebad;
+                    }
+                }
+
+                // (b) All-zero input x -> exact 0 Q8_1 output
+                std::vector<float> x_zero(size_t(4) * eni, 0.0f);
+                Buffer dx_zero(x_zero), dqx_zero(k::native_q8_1_bytes(eni, 4));
+                k::native_quantize_q8_1(dx_zero.as(), dqx_zero.ptr, eni, 4, stream);
+                for (int rows : {1, 4}) {
+                    const size_t qb = k::native_q8_1_bytes(eff, rows);
+                    Buffer dq_out(qb);
+                    if (!p::metal_detail::dense_gu_swiglu_q8(type, dwg.ptr, dwu.ptr, dqx_zero.ptr, dq_out.ptr,
+                                                             rows, eni, eff, stream)) {
+                        std::printf("FAIL dense_gu_swiglu_q8 zero-x false %s r=%d\n", tname, rows);
+                        ++bad;
+                    }
+                    ck(g::stream_synchronize(stream));
+                    auto out_b = dq_out.read<unsigned char>(qb);
+                    int zbad = 0;
+                    for (unsigned char byte : out_b) if (byte != 0) ++zbad;
+                    if (zbad) {
+                        std::printf("FAIL dense_gu_swiglu_q8 zero-x %s r=%d: %d non-zero bytes\n", tname, rows, zbad);
+                        bad += zbad;
+                    }
+                }
+
+                // (c) Poisoned tail rows past rows < 8 -> zero out-of-bounds writes
+                const size_t row_qb = k::native_q8_1_bytes(eff, 1);
+                const size_t full_qb = row_qb * 8;
+                std::vector<unsigned char> poison(full_qb, 0xA5u);
+                auto x8 = values(size_t(8) * eni, 0.5f);
+                Buffer dx8(x8), dqx8(k::native_q8_1_bytes(eni, 8)), dq_tail(full_qb);
+                k::native_quantize_q8_1(dx8.as(), dqx8.ptr, eni, 8, stream);
+                for (int rows : {1, 2, 3, 5, 7}) {
+                    dq_tail.put(poison.data(), full_qb);
+                    if (!p::metal_detail::dense_gu_swiglu_q8(type, dwg.ptr, dwu.ptr, dqx8.ptr, dq_tail.ptr,
+                                                             rows, eni, eff, stream)) {
+                        std::printf("FAIL dense_gu_swiglu_q8 tail false %s r=%d\n", tname, rows);
+                        ++bad;
+                    }
+                    ck(g::stream_synchronize(stream));
+                    auto got_b = dq_tail.read<unsigned char>(full_qb);
+                    int tbad = 0;
+                    for (size_t i = size_t(rows) * row_qb; i < full_qb; ++i) {
+                        if (got_b[i] != 0xA5u) ++tbad;
+                    }
+                    if (tbad) {
+                        std::printf("FAIL dense_gu_swiglu_q8 tail OOB %s r=%d: %d clobbered bytes\n", tname, rows, tbad);
+                        bad += tbad;
+                    }
+                }
+            }
+        }
+
+        // Null pointer guards + Planar Q8 registry guard (RAII cleanup)
+        {
+            const int pni = 256, pff = 64;
+            const size_t wb = k::native_mmvq_weight_bytes(GGML_TYPE_Q8_0, pni, pff);
+            auto wg_b = make_tiled_quant_weights(GGML_TYPE_Q8_0, pni, pff, 0.35f);
+            auto wu_b = make_tiled_quant_weights(GGML_TYPE_Q8_0, pni, pff, 0.55f);
+            Buffer dwg(wb), dwu(wb);
+            dwg.put(wg_b.data(), wb);
+            dwu.put(wu_b.data(), wb);
+            Buffer dqx(k::native_q8_1_bytes(pni, 2)), dqo(k::native_q8_1_bytes(pff, 2));
+            if (p::metal_detail::dense_gu_swiglu_q8(8, nullptr, dwu.ptr, dqx.ptr, dqo.ptr, 1, pni, pff, stream) ||
+                p::metal_detail::dense_gu_swiglu_q8(8, dwg.ptr, nullptr, dqx.ptr, dqo.ptr, 1, pni, pff, stream) ||
+                p::metal_detail::dense_gu_swiglu_q8(8, dwg.ptr, dwu.ptr, nullptr, dqo.ptr, 1, pni, pff, stream) ||
+                p::metal_detail::dense_gu_swiglu_q8(8, dwg.ptr, dwu.ptr, dqx.ptr, nullptr, 1, pni, pff, stream)) {
+                std::printf("FAIL: dense_gu_swiglu_q8 accepted null pointer\n");
+                ++bad;
+            }
+            struct ScopedPlanarReg {
+                const void* ptr = nullptr;
+                size_t bytes = 0;
+                ScopedPlanarReg(const void* p, size_t b, int64_t ni, int64_t no) : ptr(p), bytes(b) {
+                    p::metal_planar_pack_register(ptr, bytes, p::PlanarPackFormat::Q8_0_K8, ni, no);
+                }
+                ~ScopedPlanarReg() {
+                    if (ptr && bytes) p::metal_planar_pack_unregister_range(ptr, bytes);
+                }
+            };
+            {
+                ScopedPlanarReg reg_g(dwg.ptr, wb, pni, pff);
+                if (p::metal_detail::dense_gu_swiglu_q8(8, dwg.ptr, dwu.ptr, dqx.ptr, dqo.ptr, 1, pni, pff, stream)) {
+                    std::printf("FAIL: dense_gu_swiglu_q8 ran with registered planar w_gate\n");
+                    ++bad;
+                }
+            }
+            {
+                ScopedPlanarReg reg_u(dwu.ptr, wb, pni, pff);
+                if (p::metal_detail::dense_gu_swiglu_q8(8, dwg.ptr, dwu.ptr, dqx.ptr, dqo.ptr, 2, pni, pff, stream)) {
+                    std::printf("FAIL: dense_gu_swiglu_q8 ran with registered planar w_up\n");
+                    ++bad;
+                }
+            }
+            // Confirm clean unregistration restores dispatch
+            if (!p::metal_detail::dense_gu_swiglu_q8(8, dwg.ptr, dwu.ptr, dqx.ptr, dqo.ptr, 1, pni, pff, stream)) {
+                std::printf("FAIL: dense_gu_swiglu_q8 stayed blocked after planar unregister\n");
+                ++bad;
+            }
+            ck(g::stream_synchronize(stream));
+        }
+        p::metal_detail::set_dense_gu_swiglu_for_test(-1);
+        std::printf("dense_gu_swiglu_q8 parity: %d shape/type/row cases + 12 graphs checked\n", gu_checks);
+    }
+
+    // 7. dense_gu_geglu_q8 parity + graph capture + edge cases across Q4_K(12), Q5_K(13), Q6_K(14), Q8_0(8)
+    {
+        // Rollback toggle gates dense_gu_geglu_q8 the same as dense_gu_swiglu_q8
+        {
+            const int gni = 256, gff = 32;
+            const size_t wb = k::native_mmvq_weight_bytes(GGML_TYPE_Q4_K, gni, gff);
+            Buffer dwg(wb), dwu(wb), dqx(k::native_q8_1_bytes(gni, 1)), dqo(k::native_q8_1_bytes(gff, 1));
+            p::metal_detail::set_dense_gu_swiglu_for_test(0);
+            if (p::metal_detail::dense_gu_geglu_q8(GGML_TYPE_Q4_K, dwg.ptr, dwu.ptr, dqx.ptr, dqo.ptr,
+                                                   1, gni, gff, stream)) {
+                std::printf("FAIL: dense_gu_geglu_q8 ran with toggle=0\n");
+                ++bad;
+            }
+            p::metal_detail::set_dense_gu_swiglu_for_test(1);
+            if (p::metal_detail::dense_gu_geglu_q8(GGML_TYPE_Q4_K, nullptr, dwu.ptr, dqx.ptr, dqo.ptr, 1, gni, gff, stream) ||
+                p::metal_detail::dense_gu_geglu_q8(GGML_TYPE_Q4_K, dwg.ptr, nullptr, dqx.ptr, dqo.ptr, 1, gni, gff, stream) ||
+                p::metal_detail::dense_gu_geglu_q8(GGML_TYPE_Q4_K, dwg.ptr, dwu.ptr, nullptr, dqo.ptr, 1, gni, gff, stream) ||
+                p::metal_detail::dense_gu_geglu_q8(GGML_TYPE_Q4_K, dwg.ptr, dwu.ptr, dqx.ptr, nullptr, 1, gni, gff, stream)) {
+                std::printf("FAIL: dense_gu_geglu_q8 accepted null pointer\n");
+                ++bad;
+            }
+        }
+
+        struct GeShapeCase { int ni, n_ff; std::vector<int> rows; };
+        const std::vector<GeShapeCase> cases = {
+            {256,  32,    {1, 2, 4, 8}},
+            {2560, 10240, {1, 2, 4, 8}},
+            {2560, 12288, {1, 2, 4, 8}},
+        };
+        int geglu_checks = 0;
+        for (int type : {12, 13, 14, 8}) {
+            const char* tname = ggml_type_name(ggml_type(type));
+            for (const auto& sc : cases) {
+                auto wg_bytes = make_tiled_quant_weights(type, sc.ni, sc.n_ff, 0.35f);
+                auto wu_bytes = make_tiled_quant_weights(type, sc.ni, sc.n_ff, 0.55f);
+                Buffer dwg(wg_bytes.size()), dwu(wu_bytes.size());
+                dwg.put(wg_bytes.data(), wg_bytes.size());
+                dwu.put(wu_bytes.data(), wu_bytes.size());
+
+                const int max_r = 8;
+                auto x_all = values(size_t(max_r) * sc.ni, 0.5f);
+                Buffer dx_all(x_all), dqx_all(k::native_q8_1_bytes(sc.ni, max_r));
+                k::native_quantize_q8_1(dx_all.as(), dqx_all.ptr, sc.ni, max_r, stream);
+
+                Buffer dg(size_t(max_r) * sc.n_ff * 4), du(size_t(max_r) * sc.n_ff * 4);
+                Buffer dh(size_t(max_r) * sc.n_ff * 4);
+                Buffer dq_ref(k::native_q8_1_bytes(sc.n_ff, max_r));
+                Buffer dq_fus(k::native_q8_1_bytes(sc.n_ff, max_r));
+
+                for (int rows : sc.rows) {
+                    k::native_mmvq(type, dwg.ptr, dqx_all.ptr, dg.as(), sc.ni, sc.n_ff, rows, stream);
+                    k::native_mmvq(type, dwu.ptr, dqx_all.ptr, du.as(), sc.ni, sc.n_ff, rows, stream);
+                    p::geglu(dg.as(), du.as(), dh.as(), rows * sc.n_ff, stream);
+                    k::native_quantize_q8_1(dh.as(), dq_ref.ptr, sc.n_ff, rows, stream);
+
+                    const bool ok = p::metal_detail::dense_gu_geglu_q8(
+                        type, dwg.ptr, dwu.ptr, dqx_all.ptr, dq_fus.ptr, rows, sc.ni, sc.n_ff, stream);
+                    if (!ok) {
+                        std::printf("FAIL dense_gu_geglu_q8 returned false for %s ni=%d n_ff=%d r=%d\n",
+                                    tname, sc.ni, sc.n_ff, rows);
+                        ++bad;
+                        continue;
+                    }
+                    ck(g::stream_synchronize(stream));
+                    const size_t qb = k::native_q8_1_bytes(sc.n_ff, rows);
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "dense_gu_geglu_q8 %s ni=%d n_ff=%d r=%d",
+                                  tname, sc.ni, sc.n_ff, rows);
+                    bad += compare_q8_1_parity(dq_fus.read<unsigned char>(qb),
+                                               dq_ref.read<unsigned char>(qb),
+                                               sc.n_ff, rows, lbl, 1e-3f);
+                    ++geglu_checks;
+                }
+            }
+
+            // Graph capture chain: native_quantize_q8_1 -> dense_gu_geglu_q8 -> native_mmvq
+            {
+                const int gni = 2560, gff = 256, gdown = 64;
+                auto wg_b = make_tiled_quant_weights(type, gni, gff, 0.4f);
+                auto wu_b = make_tiled_quant_weights(type, gni, gff, 0.6f);
+                auto wd_b = make_tiled_quant_weights(type, gff, gdown, 0.35f);
+                Buffer dwg(wg_b.size()), dwu(wu_b.size()), dwd(wd_b.size());
+                dwg.put(wg_b.data(), wg_b.size());
+                dwu.put(wu_b.data(), wu_b.size());
+                dwd.put(wd_b.data(), wd_b.size());
+                for (int rows : {1, 4}) {
+                    auto xa = values(size_t(rows) * gni, 0.45f);
+                    auto xb = values(size_t(rows) * gni, 0.75f);
+                    Buffer dx(xa), dqx(k::native_q8_1_bytes(gni, rows));
+                    Buffer dq_fus(k::native_q8_1_bytes(gff, rows)), dout_fus(size_t(rows) * gdown * 4);
+                    Buffer dout_eager(size_t(rows) * gdown * 4);
+                    Buffer dg(size_t(rows) * gff * 4), du(size_t(rows) * gff * 4), dh(size_t(rows) * gff * 4);
+                    Buffer dq_ref(k::native_q8_1_bytes(gff, rows)), dout_ref(size_t(rows) * gdown * 4);
+
+                    ck(g::begin_capture(stream));
+                    k::native_quantize_q8_1(dx.as(), dqx.ptr, gni, rows, stream);
+                    if (!p::metal_detail::dense_gu_geglu_q8(type, dwg.ptr, dwu.ptr, dqx.ptr, dq_fus.ptr,
+                                                            rows, gni, gff, stream)) {
+                        std::printf("FAIL dense_gu_geglu_q8 graph returned false %s r=%d\n", tname, rows);
+                        ++bad;
+                    }
+                    k::native_mmvq(type, dwd.ptr, dq_fus.ptr, dout_fus.as(), gff, gdown, rows, stream);
+                    g::Graph gr = nullptr;
+                    ck(g::end_capture(stream, &gr));
+                    g::GraphExec ex = nullptr;
+                    ck(g::graph_instantiate(&ex, gr));
+                    g::graph_destroy(gr);
+
+                    for (int run = 0; run < 2; ++run) {
+                        const auto& xin = (run == 0) ? xa : xb;
+                        dx.put(xin.data(), xin.size() * 4);
+                        ck(g::graph_launch(ex, stream));
+                        k::native_mmvq(type, dwd.ptr, dq_fus.ptr, dout_eager.as(), gff, gdown, rows, stream);
+                        k::native_mmvq(type, dwg.ptr, dqx.ptr, dg.as(), gni, gff, rows, stream);
+                        k::native_mmvq(type, dwu.ptr, dqx.ptr, du.as(), gni, gff, rows, stream);
+                        p::geglu(dg.as(), du.as(), dh.as(), rows * gff, stream);
+                        k::native_quantize_q8_1(dh.as(), dq_ref.ptr, gff, rows, stream);
+                        k::native_mmvq(type, dwd.ptr, dq_ref.ptr, dout_ref.as(), gff, gdown, rows, stream);
+                        ck(g::stream_synchronize(stream));
+                        const size_t qb = k::native_q8_1_bytes(gff, rows);
+                        char lbl[128];
+                        std::snprintf(lbl, sizeof(lbl), "dense_gu_geglu_q8 graph chain %s r=%d run=%d", tname, rows, run);
+                        bad += compare_q8_1_parity(dq_fus.read<unsigned char>(qb),
+                                                   dq_ref.read<unsigned char>(qb),
+                                                   gff, rows, lbl, 1e-3f);
+                        auto of = dout_fus.read(size_t(rows) * gdown);
+                        auto oe = dout_eager.read(size_t(rows) * gdown);
+                        auto orf = dout_ref.read(size_t(rows) * gdown);
+                        bad += compare(of, oe, lbl, 0.0f);
+                        double num = 0.0, den = 0.0;
+                        for (size_t i = 0; i < of.size(); ++i) {
+                            const double d = double(of[i]) - double(orf[i]);
+                            num += d * d;
+                            den += double(orf[i]) * double(orf[i]);
+                        }
+                        const double rel_l2 = std::sqrt(num) / (std::sqrt(den) + 1e-12);
+                        if (!std::isfinite(rel_l2) || rel_l2 > 5e-3) {
+                            std::printf("FAIL %s: end-to-end rel_l2=%g\n", lbl, rel_l2);
+                            ++bad;
+                        }
+                    }
+                    ck(g::graph_exec_destroy(ex));
+                }
+            }
+
+            // Extreme large positive/negative gate (verifies precise::tanh never produces NaN) + poisoned tail
+            {
+                const int eni = 256, eff = 64;
+                const auto ty = ggml_type(type);
+                ggml_quantize_init(ty);
+                std::vector<float> imp(size_t(eni), 1.0f);
+                std::vector<float> wg_big(size_t(eff) * eni);
+                for (int o = 0; o < eff; ++o)
+                    for (int i = 0; i < eni; ++i)
+                        wg_big[size_t(o) * eni + size_t(i)] = (o < 32) ? 2.0f : -2.0f;
+                std::vector<float> wu_pos(size_t(eff) * eni, 0.5f);
+                const size_t wb = k::native_mmvq_weight_bytes(type, eni, eff);
+                std::vector<unsigned char> wg_q(wb), wu_q(wb);
+                ggml_quantize_chunk(ty, wg_big.data(), wg_q.data(), 0, eff, eni, imp.data());
+                ggml_quantize_chunk(ty, wu_pos.data(), wu_q.data(), 0, eff, eni, imp.data());
+                Buffer dwg(wb), dwu(wb);
+                dwg.put(wg_q.data(), wb);
+                dwu.put(wu_q.data(), wb);
+
+                std::vector<float> x_big(size_t(4) * eni, 1.5f);
+                Buffer dx_big(x_big), dqx_big(k::native_q8_1_bytes(eni, 4));
+                k::native_quantize_q8_1(dx_big.as(), dqx_big.ptr, eni, 4, stream);
+                Buffer dg(size_t(4) * eff * 4), du(size_t(4) * eff * 4), dh(size_t(4) * eff * 4);
+                for (int rows : {1, 4}) {
+                    const size_t qb = k::native_q8_1_bytes(eff, rows);
+                    Buffer dq_ref(qb), dq_fus(qb);
+                    k::native_mmvq(type, dwg.ptr, dqx_big.ptr, dg.as(), eni, eff, rows, stream);
+                    k::native_mmvq(type, dwu.ptr, dqx_big.ptr, du.as(), eni, eff, rows, stream);
+                    p::geglu(dg.as(), du.as(), dh.as(), rows * eff, stream);
+                    k::native_quantize_q8_1(dh.as(), dq_ref.ptr, eff, rows, stream);
+                    if (!p::metal_detail::dense_gu_geglu_q8(type, dwg.ptr, dwu.ptr, dqx_big.ptr, dq_fus.ptr,
+                                                            rows, eni, eff, stream)) {
+                        std::printf("FAIL dense_gu_geglu_q8 extreme-gate false %s r=%d\n", tname, rows);
+                        ++bad;
+                    }
+                    ck(g::stream_synchronize(stream));
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "dense_gu_geglu_q8 extreme-gate %s r=%d", tname, rows);
+                    bad += compare_q8_1_parity(dq_fus.read<unsigned char>(qb),
+                                               dq_ref.read<unsigned char>(qb),
+                                               eff, rows, lbl, 1e-3f);
+                }
+            }
+        }
+        p::metal_detail::set_dense_gu_swiglu_for_test(-1);
+        std::printf("dense_gu_geglu_q8 parity: %d shape/type/row cases + 8 graphs checked\n", geglu_checks);
+    }
+
+    // 8. geglu_half separate-pointer FP16 parity + extreme-gate NaN safety + validation + graph capture
+    {
+        // Zero-count no-op and null-pointer validation
+        p::metal_detail::geglu_half(nullptr, nullptr, nullptr, 0, stream);
+        {
+            Buffer dummy(64);
+            for (int which = 0; which < 3; ++which) {
+                bool threw = false;
+                try {
+                    p::metal_detail::geglu_half(which == 0 ? nullptr : dummy.as(),
+                                                which == 1 ? nullptr : dummy.as(),
+                                                which == 2 ? nullptr : static_cast<uint16_t*>(dummy.ptr),
+                                                16, stream);
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                if (!threw) {
+                    std::printf("FAIL geglu_half null arg %d did not throw\n", which);
+                    ++bad;
+                }
+            }
+        }
+
+        int gh_checks = 0;
+        for (int n : {32, 128, 1024, 10240}) {
+            auto gv = values(size_t(n), 3.0f);
+            auto uv = values(size_t(n), 1.5f);
+            // Inject extreme positive and negative gate values to verify precise::tanh NaN-safety
+            gv[0] = 100.0f;  uv[0] = 2.0f;
+            gv[1] = -100.0f; uv[1] = 2.0f;
+            gv[2] = 1000.0f; uv[2] = 0.25f;
+            gv[3] = -1000.0f; uv[3] = 0.25f;
+            Buffer dg(gv), du(uv), dh_f32(size_t(n) * 4), dh_ref(size_t(n) * 2), dh_fus(size_t(n) * 2);
+
+            p::geglu(dg.as(), du.as(), dh_f32.as(), n, stream);
+            p::metal_detail::to_half(dh_f32.as(), dh_ref.ptr, n, n, 1, stream);
+            p::metal_detail::geglu_half(dg.as(), du.as(), static_cast<uint16_t*>(dh_fus.ptr), n, stream);
+            ck(g::stream_synchronize(stream));
+
+            auto h_r = dh_ref.read<_Float16>(size_t(n));
+            auto h_f = dh_fus.read<_Float16>(size_t(n));
+            int hbad = 0;
+            float max_d = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                const float rf = float(h_r[size_t(i)]);
+                const float ff = float(h_f[size_t(i)]);
+                const float d = std::abs(ff - rf);
+                max_d = std::max(max_d, d);
+                if (!std::isfinite(ff) || d > 1e-3f * (1.0f + std::abs(rf))) ++hbad;
+            }
+            if (hbad) {
+                std::printf("FAIL geglu_half n=%d: %d mismatches max=%g\n", n, hbad, max_d);
+                bad += hbad;
+            }
+            ++gh_checks;
+        }
+
+        // Odd size (n = 13) vs CPU float -> _Float16 reference
+        {
+            const int n = 13;
+            auto gv = values(size_t(n), 2.5f);
+            auto uv = values(size_t(n), 1.25f);
+            Buffer dg(gv), du(uv), dh_f32(size_t(n) * 4), dh_fus(size_t(n) * 2);
+            p::geglu(dg.as(), du.as(), dh_f32.as(), n, stream);
+            p::metal_detail::geglu_half(dg.as(), du.as(), static_cast<uint16_t*>(dh_fus.ptr), n, stream);
+            ck(g::stream_synchronize(stream));
+            auto f_r = dh_f32.read(size_t(n));
+            auto h_f = dh_fus.read<_Float16>(size_t(n));
+            int hbad = 0;
+            for (int i = 0; i < n; ++i) {
+                const float rf = float(_Float16(f_r[size_t(i)]));
+                const float ff = float(h_f[size_t(i)]);
+                if (!std::isfinite(ff) || std::abs(ff - rf) > 1e-3f * (1.0f + std::abs(rf))) ++hbad;
+            }
+            if (hbad) {
+                std::printf("FAIL geglu_half odd n=%d: %d mismatches\n", n, hbad);
+                bad += hbad;
+            }
+            ++gh_checks;
+        }
+
+        // Graph capture test for geglu_half
+        {
+            const int n = 1024;
+            auto ga = values(size_t(n), 2.0f), ua = values(size_t(n), 1.0f);
+            auto gb = values(size_t(n), 3.5f), ub = values(size_t(n), 0.75f);
+            Buffer dg(ga), du(ua), dh_f32(size_t(n) * 4), dh_ref(size_t(n) * 2), dh_fus(size_t(n) * 2);
+
+            ck(g::begin_capture(stream));
+            p::metal_detail::geglu_half(dg.as(), du.as(), static_cast<uint16_t*>(dh_fus.ptr), n, stream);
+            g::Graph gr = nullptr;
+            ck(g::end_capture(stream, &gr));
+            g::GraphExec ex = nullptr;
+            ck(g::graph_instantiate(&ex, gr));
+            g::graph_destroy(gr);
+
+            for (int run = 0; run < 2; ++run) {
+                const auto& gv = (run == 0) ? ga : gb;
+                const auto& uv = (run == 0) ? ua : ub;
+                dg.put(gv.data(), gv.size() * 4);
+                du.put(uv.data(), uv.size() * 4);
+                ck(g::graph_launch(ex, stream));
+                p::geglu(dg.as(), du.as(), dh_f32.as(), n, stream);
+                p::metal_detail::to_half(dh_f32.as(), dh_ref.ptr, n, n, 1, stream);
+                ck(g::stream_synchronize(stream));
+                auto h_r = dh_ref.read<_Float16>(size_t(n));
+                auto h_f = dh_fus.read<_Float16>(size_t(n));
+                int hbad = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (h_f[size_t(i)] != h_r[size_t(i)]) ++hbad;
+                }
+                if (hbad) {
+                    std::printf("FAIL geglu_half graph run=%d: %d mismatches\n", run, hbad);
+                    bad += hbad;
+                }
+            }
+            ck(g::graph_exec_destroy(ex));
+        }
+        std::printf("geglu_half parity: %d sizes + odd/validation/graph checked\n", gh_checks);
+    }
+
+    return bad;
+}
+
+template<class Fn>
+static double bench_median_us(g::Stream stream, int warmup, int reps, Fn&& fn) {
+    for (int i = 0; i < warmup; ++i) fn();
+    ck(g::stream_synchronize(stream));
+    double samples[5];
+    for (int t = 0; t < 5; ++t) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i) fn();
+        ck(g::stream_synchronize(stream));
+        const auto t1 = std::chrono::steady_clock::now();
+        samples[t] = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(reps);
+    }
+    std::sort(std::begin(samples), std::end(samples));
+    return samples[2];
+}
+
+static int run_bench_dense_fuse(g::Stream stream) {
+    g::metal::set_optimize(true);
+    p::metal_detail::set_fused_norm_q8_for_test(-1);
+    p::metal_detail::set_dense_gu_swiglu_for_test(-1);
+    p::Mmq mmq;
+    (void) mmq;
+    const float eps = 1e-5f;
+
+    std::printf("\n=== Benchmark 1: native_add_rms_norm_q8_1 (n=2560) ===\n");
+    std::printf("%-6s %-5s %10s %10s %9s\n", "rows", "add", "unfused_us", "fused_us", "speedup");
+    {
+        const int n = 2560;
+        auto wv = values(size_t(n), 0.9f);
+        Buffer dw(wv);
+        for (int rows : {1, 2, 8, 2048}) {
+            auto x0 = values(size_t(rows) * n, 0.5f);
+            auto addv = values(size_t(rows) * n, 0.001f);
+            Buffer dx(x0), dadd(addv), dy(size_t(rows) * n * 4), dq(k::native_q8_1_bytes(n, rows));
+            const int reps = (rows >= 512) ? 20 : 200;
+            for (bool with_add : {false, true}) {
+                p::metal_detail::set_fused_norm_q8_for_test(0);
+                const double t_unf = bench_median_us(stream, 5, reps, [&] {
+                    k::native_add_rms_norm_q8_1(dx.as(), with_add ? dadd.as() : nullptr, dw.as(),
+                                                dy.as(), dq.ptr, n, rows, eps, 256, stream);
+                });
+                dx.put(x0.data(), x0.size() * 4);
+                p::metal_detail::set_fused_norm_q8_for_test(1);
+                const double t_fus = bench_median_us(stream, 5, reps, [&] {
+                    k::native_add_rms_norm_q8_1(dx.as(), with_add ? dadd.as() : nullptr, dw.as(),
+                                                dy.as(), dq.ptr, n, rows, eps, 256, stream);
+                });
+                std::printf("%-6d %-5s %10.2f %10.2f %8.2fx\n",
+                            rows, with_add ? "yes" : "no", t_unf, t_fus, t_unf / t_fus);
+            }
+        }
+        p::metal_detail::set_fused_norm_q8_for_test(-1);
+    }
+
+    std::printf("\n=== Benchmark 2: add_rms_norm_half (n=2560, rows=2048) ===\n");
+    std::printf("%-6s %-5s %10s %10s %9s\n", "rows", "add", "unfused_us", "fused_us", "speedup");
+    {
+        const int n = 2560, rows = 2048;
+        auto x0 = values(size_t(rows) * n, 0.5f);
+        auto addv = values(size_t(rows) * n, 0.001f);
+        auto wv = values(size_t(n), 0.9f);
+        Buffer dx(x0), dadd(addv), dw(wv), dy(size_t(rows) * n * 4), dh(size_t(rows) * n * 2);
+        for (bool with_add : {false, true}) {
+            p::metal_detail::set_fused_norm_q8_for_test(0);
+            const double t_unf = bench_median_us(stream, 5, 20, [&] {
+                p::metal_detail::add_rms_norm_half(dx.as(), with_add ? dadd.as() : nullptr, dw.as(),
+                                                   dy.as(), dh.ptr, n, rows, eps, stream);
+            });
+            dx.put(x0.data(), x0.size() * 4);
+            p::metal_detail::set_fused_norm_q8_for_test(1);
+            const double t_fus = bench_median_us(stream, 5, 20, [&] {
+                p::metal_detail::add_rms_norm_half(dx.as(), with_add ? dadd.as() : nullptr, dw.as(),
+                                                   dy.as(), dh.ptr, n, rows, eps, stream);
+            });
+            std::printf("%-6d %-5s %10.2f %10.2f %8.2fx\n",
+                        rows, with_add ? "yes" : "no", t_unf, t_fus, t_unf / t_fus);
+        }
+        p::metal_detail::set_fused_norm_q8_for_test(-1);
+    }
+
+    std::printf("\n=== Benchmark 3: dense_gu_swiglu_q8 vs unfused (Nanbeige 2560x10496, Spark 2560x9216) ===\n");
+    std::printf("%-10s %-5s %-4s %11s %11s %10s %9s %9s\n",
+                "model", "type", "rows", "unf_2k_us", "unf_3k_us", "fused_us", "vs_2k", "vs_3k");
+    struct ModelShape { const char* name; int ni, n_ff; };
+    const ModelShape models[] = {
+        {"Nanbeige", 2560, 10496},
+        {"Spark",    2560, 9216},
+    };
+    const float kNoClamp = std::numeric_limits<float>::max();
+    for (const auto& ms : models) {
+        const int max_r = 8;
+        auto x_all = values(size_t(max_r) * ms.ni, 0.5f);
+        Buffer dx_all(x_all), dqx_all(k::native_q8_1_bytes(ms.ni, max_r));
+        k::native_quantize_q8_1(dx_all.as(), dqx_all.ptr, ms.ni, max_r, stream);
+        Buffer dg(size_t(max_r) * ms.n_ff * 4), du(size_t(max_r) * ms.n_ff * 4), dh(size_t(max_r) * ms.n_ff * 4);
+        Buffer dq_out(k::native_q8_1_bytes(ms.n_ff, max_r));
+        for (int type : {12, 13, 14, 8}) {
+            const char* tname = ggml_type_name(ggml_type(type));
+            auto wg_b = make_tiled_quant_weights(type, ms.ni, ms.n_ff, 0.35f);
+            auto wu_b = make_tiled_quant_weights(type, ms.ni, ms.n_ff, 0.55f);
+            Buffer dwg(wg_b.size()), dwu(wu_b.size());
+            dwg.put(wg_b.data(), wg_b.size());
+            dwu.put(wu_b.data(), wu_b.size());
+
+            k::NativeMmvqMany many{};
+            many.count = 2;
+            many.w[0] = dwg.ptr; many.x_q8_1[0] = dqx_all.ptr; many.y[0] = dg.as(); many.n_out[0] = ms.n_ff;
+            many.w[1] = dwu.ptr; many.x_q8_1[1] = dqx_all.ptr; many.y[1] = du.as(); many.n_out[1] = ms.n_ff;
+
+            for (int rows : {1, 2, 4, 8}) {
+                const int reps = (rows >= 4) ? 25 : 40;
+                const double t_2k = bench_median_us(stream, 5, reps, [&] {
+                    k::native_mmvq_many_rows(type, many, ms.ni, rows, stream);
+                    k::native_swiglu_quantize_q8_1(dg.as(), du.as(), dq_out.ptr, ms.n_ff, rows, stream);
+                });
+                const double t_3k = bench_median_us(stream, 5, reps, [&] {
+                    k::native_mmvq_many_rows(type, many, ms.ni, rows, stream);
+                    p::swiglu_clamp(dg.as(), du.as(), dh.as(), ms.n_ff * rows, kNoClamp, stream);
+                    k::native_quantize_q8_1(dh.as(), dq_out.ptr, ms.n_ff, rows, stream);
+                });
+                const double t_fus = bench_median_us(stream, 5, reps, [&] {
+                    p::metal_detail::dense_gu_swiglu_q8(
+                        type, dwg.ptr, dwu.ptr, dqx_all.ptr, dq_out.ptr, rows, ms.ni, ms.n_ff, stream);
+                });
+                std::printf("%-10s %-5s %-4d %11.2f %11.2f %10.2f %8.2fx %8.2fx\n",
+                            ms.name, tname, rows, t_2k, t_3k, t_fus, t_2k / t_fus, t_3k / t_fus);
+            }
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char** argv){
     int bad=0;g::Stream stream;ck(g::stream_create(&stream));
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench-dense-fuse") == 0) {
+            const int rc = run_bench_dense_fuse(stream);
+            ck(g::stream_synchronize(stream));
+            ck(g::stream_destroy(stream));
+            ggml_quantize_free();
+            return rc;
+        }
+    }
     const int ni=256,no=5,rows=3,matrices=2;auto wf=values(matrices*no*ni),x=values(rows*ni,.8f);std::vector<float> importance(ni,1);
     Buffer dx(x),q(p::Mmq::q8_bytes(rows,ni)),y(rows*no*4);k::native_quantize_q8_1(dx.as(),q.ptr,ni,rows,stream);ck(g::stream_synchronize(stream));
     auto qb=q.read<unsigned char>(k::native_q8_1_bytes(ni,rows));std::vector<float> xq(x.size());
@@ -812,7 +2084,7 @@ int main(){
                 bad += compare(dy1.read(size_t(n1)), cpu_ref(n0, n1, 1), lbl, 1e-3f);
             }
         }
-        // (d) BW2 multi-row & odd-tail parity for Q6_K/Q5_K/Q4_K/Q8_0:
+        // (d) BW2 multi-row & odd-tail parity for Q6_K/Q5_K/Q4_K/Q8_0/IQ4_XS:
         // Covers rows in {1,2,3,4,5,8} and non-multiple-of-4/8/16/64 no in {1,3,17,255,257,1025,2051}
         // (exercising both fast_r2/r3/r4/r8 and mma256 with NaN-initialized output + OOB guard floats),
         // plus Q8_0 ni=288 (multiple of 32, non-multiple of 256) and native_mmvq_many_rows with total>=2048.
@@ -832,7 +2104,7 @@ int main(){
             auto bwf = values(size_t(bno_max) * bni, 0.4f);
             std::vector<float> bimp(bni, 1.0f);
 
-            for (int t : {14, 13, 12, 8}) {
+            for (int t : {14, 13, 12, 8, 23}) {
                 auto gt = ggml_type(t);
                 ggml_quantize_init(gt);
                 const size_t wb = k::native_mmvq_weight_bytes(t, bni, bno_max);
@@ -1642,7 +2914,7 @@ int main(){
                 bad += compare(dy1.read(size_t(rows) * n1), ry1.read(size_t(rows) * n1), lbl, 1e-4f);
             }
 
-            // _mma256_32 (no=4096, ni=512, rows=2,4,5,8) for Q4_K, Q5_K, Q6_K, Q8_0
+            // _mma256_32 (no=4096, ni=512, rows=2,4,5,8) for Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS
             const int mni = 512, mno = 4096;
             auto mx = values(size_t(8) * mni, 0.65f);
             Buffer dmx(mx), mq(k::native_q8_1_bytes(mni, 8));
@@ -1656,7 +2928,7 @@ int main(){
             }
             auto mwf = values(size_t(mno) * mni, 0.35f);
             std::vector<float> mimp(mni, 1.0f);
-            for (int t : {12, 13, 14, 8}) {
+            for (int t : {12, 13, 14, 8, 23}) {
                 auto gt = ggml_type(t);
                 ggml_quantize_init(gt);
                 const size_t wb = k::native_mmvq_weight_bytes(t, mni, mno);
@@ -1776,7 +3048,7 @@ int main(){
         // Large n_in=2048 sweep: exercises q8_0 _k4/_k4r4/_k4r8/_fast1/_fast2/_mma256_16 and q6_K _fast1
         run_indexed_suite(2048, 2200, {8, 14}, {103, 1024, 2048, 2051}, {1, 2, 4, 8}, false, "ni2048");
         // Large n_out=8195 sweep: exercises >=8192 thresholds (_fast4/_fast4_a10/_mma256/NR=4) & non-mulr2 Q2_0
-        run_indexed_suite(256, 8256, {14, 8, 12, 13, 42}, {8195}, {1, 2, 4, 8}, false, "no8195");
+        run_indexed_suite(256, 8256, {14, 8, 12, 13, 23, 42}, {8195}, {1, 2, 4, 8}, false, "no8195");
         // Non-256-multiple n_in=288 for Q8_0: bypasses _mma256 to exercise _fast_r2/r4/r8/r8_4 at n_out>=2048
         run_indexed_suite(288, 2100, {8}, {2051}, {1, 2, 4, 8}, false, "ni288");
 
@@ -2107,6 +3379,497 @@ int main(){
         }
     }
 
+    // Comprehensive IQ4_XS multi-row fast_r*, mma256, mma256_32, 1r4, edge-block, graph-capture,
+    // and STRATA_METAL_IQ4XS_FAST=0 rollback parity verification.
+    {
+        struct ScopedIq4xsState {
+            ~ScopedIq4xsState() {
+                p::metal_detail::set_hw_topo_override_for_test(nullptr);
+                p::metal_detail::set_m5_decode_for_test(-1);
+                p::metal_detail::set_iq4xs_fast_for_test(-1);
+                p::metal_detail::set_metal_autotune_override_for_test(-1);
+                g::metal::set_optimize(true);
+            }
+        } iq4_guard;
+        p::metal_detail::set_iq4xs_fast_for_test(-1);
+        g::metal::set_optimize(true);
+        p::metal_detail::allow_mm_rows(false);
+
+        const int ni = 512, max_no = 8195, kPad = 64;
+        const float kGuard = -98765.25f;
+        ggml_quantize_init(GGML_TYPE_IQ4_XS);
+        const size_t rb = k::native_mmvq_weight_bytes(GGML_TYPE_IQ4_XS, ni, 1);
+
+        // Build 16 rows of Q8_1 input (0..7 for primary x, 8..15 for distinct-x kind=9).
+        auto ix_f = values(size_t(16) * ni, 0.75f);
+        Buffer dix(ix_f), iqx(k::native_q8_1_bytes(ni, 16));
+        k::native_quantize_q8_1(dix.as(), iqx.ptr, ni, 16, stream);
+        ck(g::stream_synchronize(stream));
+        auto iqb = iqx.read<uint8_t>(k::native_q8_1_bytes(ni, 16));
+        std::vector<float> ixq(ix_f.size());
+        for (size_t i = 0; i < ix_f.size(); ++i) {
+            _Float16 d; std::memcpy(&d, iqb.data() + (i / 32) * 36, 2);
+            ixq[i] = float(d) * reinterpret_cast<int8_t*>(iqb.data())[(i / 32) * 36 + 4 + i % 32];
+        }
+
+        // Tile 256 quantized IQ4_XS rows to max_no and dequantize the actual packed rows so the reference matches
+        // make_tiled_quant_weights's row permutation across all rows up to 8195.
+        auto w_packed = make_tiled_quant_weights(GGML_TYPE_IQ4_XS, ni, max_no, 0.45f);
+        std::vector<float> w_f32(size_t(max_no) * ni);
+        ggml_get_type_traits(GGML_TYPE_IQ4_XS)->to_float(w_packed.data(), w_f32.data(), w_f32.size());
+        Buffer dw(w_packed.size());
+        dw.put(w_packed.data(), w_packed.size());
+
+        std::vector<float> ref_base(size_t(16) * max_no);
+        for (int r = 0; r < 16; ++r)
+            for (int o = 0; o < max_no; ++o) {
+                double acc = 0.0;
+                for (int i = 0; i < ni; ++i)
+                    acc += double(w_f32[size_t(o) * ni + i]) * ixq[size_t(r) * ni + i];
+                ref_base[size_t(r) * max_no + o] = float(acc);
+            }
+        auto ref_slice = [&](int o_start, int no, int rows, int x_row_off) {
+            std::vector<float> ref(size_t(rows) * no);
+            for (int r = 0; r < rows; ++r)
+                for (int o = 0; o < no; ++o)
+                    ref[size_t(r) * no + o] = ref_base[size_t(x_row_off + r) * max_no + size_t(o_start + o)];
+            return ref;
+        };
+
+        auto check_dense = [&](int no, int rows, const char* tag) {
+            const size_t out_n = size_t(rows) * no;
+            std::vector<float> init(out_n + kPad, NAN);
+            for (int p = 0; p < kPad; ++p) init[out_n + p] = kGuard;
+            Buffer dy(init.size() * 4);
+            dy.put(init.data(), init.size() * 4);
+            k::native_mmvq(GGML_TYPE_IQ4_XS, dw.ptr, iqx.ptr, dy.as(), ni, no, rows, stream);
+            ck(g::stream_synchronize(stream));
+            auto got_full = dy.read(init.size());
+            int oob = 0;
+            for (int p = 0; p < kPad; ++p) if (got_full[out_n + p] != kGuard) ++oob;
+            if (oob) { std::printf("FAIL: %s no=%d r=%d wrote %d OOB guard floats\n", tag, no, rows, oob); bad += oob; }
+            std::vector<float> got(got_full.begin(), got_full.begin() + ptrdiff_t(out_n));
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "%s no=%d r=%d", tag, no, rows);
+            bad += compare(got, ref_slice(0, no, rows, 0), lbl, 1e-3f);
+        };
+
+        // (1) Apple10 20-core > 24 GiB (default ON: exercises _fast_r2/r3/r4, _fast_r8_4 at no=1025, _mma256_32 at no=2051, _mma256 at no=2563)
+        {
+            auto t20 = p::metal_detail::hw_topo();
+            t20.is_apple10 = true;
+            t20.is_apple11 = false;
+            t20.gpu_gen = 17;
+            t20.gpu_cores = 20;
+            t20.host_ram_bytes = uint64_t(64) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t20);
+            p::metal_detail::set_m5_decode_for_test(1);
+            if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default ON on Apple10 20c > 24 GiB\n");
+                ++bad;
+            }
+            for (int no : {1025, 2051, 2563})
+                for (int rows : {2, 3, 4, 5, 8})
+                    check_dense(no, rows, "iq4_xs a10_20c");
+        }
+        // (1b) Apple10 <= 24 GiB: default OFF when env unset (strict hardware-tier gate)
+        {
+            auto t16 = p::metal_detail::hw_topo();
+            t16.is_apple10 = true;
+            t16.is_apple11 = false;
+            t16.gpu_gen = 17;
+            t16.gpu_cores = 10;
+            t16.host_ram_bytes = uint64_t(24) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t16);
+            p::metal_detail::set_m5_decode_for_test(1);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on Apple10 <= 24 GiB when env unset\n");
+                ++bad;
+            }
+        }
+        // (2) Apple10 64-core > 24 GiB (default ON: exercises _1r4 at no=513, _fast_r2/r3 + _mma256_32 at no=2051/4096, _mma256 at no=8195)
+        {
+            auto t64 = p::metal_detail::hw_topo();
+            t64.is_apple10 = true;
+            t64.is_apple11 = false;
+            t64.gpu_gen = 17;
+            t64.gpu_cores = 64;
+            t64.host_ram_bytes = uint64_t(64) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t64);
+            p::metal_detail::set_m5_decode_for_test(1);
+            if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default ON on Apple10 64c > 24 GiB\n");
+                ++bad;
+            }
+            for (int no : {513, 2051, 4096, 8195})
+                for (int rows : {2, 3, 4, 5, 8})
+                    check_dense(no, rows, "iq4_xs a10_64c");
+
+            // kind=9 odd-tail {4097, 4098} (total=8195) with both same-x (_mma256/_fast_r2) and distinct-x (_fast_r*)
+            for (bool same_x : {true, false}) {
+                for (int rows : {2, 3, 4, 5, 8}) {
+                    const int n0 = 4097, n1 = 4098;
+                    std::vector<float> i0(size_t(rows) * n0 + kPad, NAN), i1(size_t(rows) * n1 + kPad, NAN);
+                    for (int p = 0; p < kPad; ++p) { i0[size_t(rows) * n0 + p] = kGuard; i1[size_t(rows) * n1 + p] = kGuard; }
+                    Buffer dy0(i0.size() * 4), dy1(i1.size() * 4);
+                    dy0.put(i0.data(), i0.size() * 4); dy1.put(i1.data(), i1.size() * 4);
+                    k::NativeMmvqMany m{};
+                    m.count = 2;
+                    m.w[0] = dw.ptr;
+                    m.w[1] = static_cast<uint8_t*>(dw.ptr) + size_t(n0) * rb;
+                    m.x_q8_1[0] = iqx.ptr;
+                    m.x_q8_1[1] = same_x ? iqx.ptr : (static_cast<uint8_t*>(iqx.ptr) + k::native_q8_1_bytes(ni, 8));
+                    m.y[0] = dy0.as(); m.y[1] = dy1.as();
+                    m.n_out[0] = n0; m.n_out[1] = n1;
+                    k::native_mmvq_many_rows(GGML_TYPE_IQ4_XS, m, ni, rows, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto g0 = dy0.read(i0.size()), g1 = dy1.read(i1.size());
+                    for (int p = 0; p < kPad; ++p)
+                        if (g0[size_t(rows) * n0 + p] != kGuard || g1[size_t(rows) * n1 + p] != kGuard) ++bad;
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "iq4_xs kind=9 %s {4097,4098} r=%d m0", same_x ? "same_x" : "diff_x", rows);
+                    bad += compare(std::vector<float>(g0.begin(), g0.begin() + ptrdiff_t(size_t(rows) * n0)),
+                                   ref_slice(0, n0, rows, 0), lbl, 1e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "iq4_xs kind=9 %s {4097,4098} r=%d m1", same_x ? "same_x" : "diff_x", rows);
+                    bad += compare(std::vector<float>(g1.begin(), g1.begin() + ptrdiff_t(size_t(rows) * n1)),
+                                   ref_slice(n0, n1, rows, same_x ? 0 : 8), lbl, 1e-3f);
+                }
+            }
+        }
+        // (3) Pre-Apple9 (Apple8 gen=14) 8-core 16 GiB topo: default OFF (fallback parity) + explicit STRATA_METAL_IQ4XS_FAST=1 opt-in parity
+        {
+            auto t8 = p::metal_detail::hw_topo();
+            t8.is_apple10 = false;
+            t8.is_apple11 = false;
+            t8.gpu_gen = 14;
+            t8.gpu_cores = 8;
+            t8.host_ram_bytes = uint64_t(16) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t8);
+            p::metal_detail::set_m5_decode_for_test(0);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected default OFF on Apple8 8c when env unset\n");
+                ++bad;
+            }
+            g::metal::set_optimize(false);
+            for (int rows : {2, 4, 8}) check_dense(129, rows, "iq4_xs unopt");
+            g::metal::set_optimize(true);
+            for (int rows : {2, 3, 4, 5, 8}) check_dense(2051, rows, "iq4_xs a8_8c default_off");
+
+            p::metal_detail::set_iq4xs_fast_for_test(1);
+            if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected ON on Apple8 8c with STRATA_METAL_IQ4XS_FAST=1\n");
+                ++bad;
+            }
+            for (int no : {257, 2051})
+                for (int rows : {2, 3, 4, 5, 8})
+                    check_dense(no, rows, "iq4_xs a8_8c opt_in=1");
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+        }
+        // (3b) Layer 1 Apple9 base tiers (gen 15/16, >= 8 cores): default ON with autotune=1,
+        // OFF with autotune=0 or override=0; Apple7/8, <8 cores, and Apple11 remain default OFF.
+        {
+            auto tm4 = p::metal_detail::hw_topo();
+            tm4.is_apple10 = false;
+            tm4.is_apple11 = false;
+            tm4.gpu_gen = 16;
+            tm4.host_ram_bytes = uint64_t(16) << 30;
+            p::metal_detail::set_m5_decode_for_test(0);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            p::metal_detail::set_metal_autotune_override_for_test(1);
+
+            for (int cores : {8, 10}) {
+                tm4.gpu_cores = cores;
+                p::metal_detail::set_hw_topo_override_for_test(&tm4);
+                if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected default ON on Apple9 M4 (gen=16, %dc, 16 GiB, autotune=1)\n",
+                                cores);
+                    ++bad;
+                }
+                char tag[48];
+                std::snprintf(tag, sizeof(tag), "iq4_xs a9_m4_%dc default_on", cores);
+                for (int no : {257, 2051})
+                    for (int rows : {2, 3, 4, 5, 8})
+                        check_dense(no, rows, tag);
+            }
+
+            p::metal_detail::set_metal_autotune_override_for_test(0);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected OFF on Apple9 M4 when autotune=0\n");
+                ++bad;
+            }
+            p::metal_detail::set_metal_autotune_override_for_test(1);
+            p::metal_detail::set_iq4xs_fast_for_test(0);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected OFF on Apple9 M4 with STRATA_METAL_IQ4XS_FAST=0\n");
+                ++bad;
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+
+            // All Apple9 base tiers (gen 15/16, >= 8 cores, any RAM) default ON with autotune=1.
+            for (int gen : {15, 16}) {
+                for (int cores : {8, 10, 14, 20, 40}) {
+                    for (uint64_t ram_g : {16ULL, 24ULL, 48ULL}) {
+                        auto t_a9 = tm4;
+                        t_a9.gpu_gen = gen;
+                        t_a9.gpu_cores = cores;
+                        t_a9.host_ram_bytes = ram_g << 30;
+                        p::metal_detail::set_hw_topo_override_for_test(&t_a9);
+                        if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                            std::printf("FAIL: iq4_xs fast expected default ON on Apple9 base (gen=%d %dc %lluG)\n",
+                                        gen, cores, static_cast<unsigned long long>(ram_g));
+                            ++bad;
+                        }
+                    }
+                }
+            }
+            // Excluded tiers: Apple7/8 (gen 13/14), <8 cores, and Apple11 stay default OFF.
+            {
+                auto t_m3_7c = tm4; t_m3_7c.gpu_gen = 15; t_m3_7c.gpu_cores = 7;
+                auto t_m4_7c = tm4; t_m4_7c.gpu_gen = 16; t_m4_7c.gpu_cores = 7;
+                auto t_m2_24g = tm4; t_m2_24g.gpu_gen = 14; t_m2_24g.gpu_cores = 10; t_m2_24g.host_ram_bytes = uint64_t(24) << 30;
+                auto t_m1_64g = tm4; t_m1_64g.gpu_gen = 13; t_m1_64g.gpu_cores = 32; t_m1_64g.host_ram_bytes = uint64_t(64) << 30;
+                auto t_a11 = tm4; t_a11.is_apple10 = true; t_a11.is_apple11 = true; t_a11.gpu_gen = 18; t_a11.gpu_cores = 20; t_a11.host_ram_bytes = uint64_t(64) << 30;
+                for (const auto& t_off : {t_m3_7c, t_m4_7c, t_m2_24g, t_m1_64g, t_a11}) {
+                    p::metal_detail::set_hw_topo_override_for_test(&t_off);
+                    if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                        std::printf("FAIL: iq4_xs fast expected default OFF on excluded tier (gen=%d c=%d ram=%lluG)\n",
+                                    t_off.gpu_gen, t_off.gpu_cores,
+                                    static_cast<unsigned long long>(t_off.host_ram_bytes >> 30));
+                        ++bad;
+                    }
+                }
+                p::metal_detail::set_hw_topo_override_for_test(&t_m2_24g);
+                p::metal_detail::set_iq4xs_fast_for_test(1);
+                if (!p::metal_detail::metal_iq4xs_fast_enabled()) {
+                    std::printf("FAIL: iq4_xs fast expected ON on excluded tier with explicit override=1\n");
+                    ++bad;
+                }
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+            p::metal_detail::set_metal_autotune_override_for_test(-1);
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        }
+        // (4) Edge-case block_iq4_xs inputs: zero block, ls=0 (-32), ls=32 (0), ls=63 (+31), subnormal d, large d, extreme nibbles
+        {
+            p::metal_detail::set_iq4xs_fast_for_test(1);
+            const int eni = 512, eno_fast = 67, eno_mma = 2051;
+            const int nb = eni / 256;
+            std::vector<uint8_t> edge_w(size_t(eno_mma) * size_t(nb) * 136, 0);
+            auto put_blk = [&](int o, int ib, uint16_t d_bits, uint16_t sh, uint32_t sl, uint8_t qbyte) {
+                uint8_t* b = edge_w.data() + (size_t(o) * size_t(nb) + size_t(ib)) * 136;
+                std::memcpy(b + 0, &d_bits, 2);
+                std::memcpy(b + 2, &sh, 2);
+                std::memcpy(b + 4, &sl, 4);
+                std::memset(b + 8, qbyte, 128);
+            };
+            auto f16_bits = [](float v) {
+                _Float16 h = _Float16(v);
+                uint16_t u = 0;
+                std::memcpy(&u, &h, 2);
+                return u;
+            };
+            for (int o = 0; o < eno_mma; ++o) {
+                switch (o % 8) {
+                case 0: // all zero block
+                    put_blk(o, 0, 0x0000u, 0x0000u, 0x00000000u, 0x00u);
+                    put_blk(o, 1, 0x0000u, 0x0000u, 0x00000000u, 0x00u);
+                    break;
+                case 1: // ls = 0 (min negative scale -32), nibbles 0x00 (-127, -127)
+                    put_blk(o, 0, f16_bits(0.01f), 0x0000u, 0x00000000u, 0x00u);
+                    put_blk(o, 1, f16_bits(-0.02f), 0x0000u, 0x00000000u, 0xFFu);
+                    break;
+                case 2: // ls = 63 (max positive scale +31), nibbles 0xFF (+113, +113)
+                    put_blk(o, 0, f16_bits(0.015f), 0xFFFFu, 0xFFFFFFFFu, 0xFFu);
+                    put_blk(o, 1, f16_bits(0.005f), 0xFFFFu, 0xFFFFFFFFu, 0xF0u);
+                    break;
+                case 3: // ls = 32 (exact zero scale ls-32==0)
+                    put_blk(o, 0, f16_bits(4.0f), 0xAAAAu, 0x00000000u, 0x0Fu);
+                    put_blk(o, 1, f16_bits(4.0f), 0xAAAAu, 0x00000000u, 0xF0u);
+                    break;
+                case 4: // subnormal d (smallest positive fp16 subnormal = 2^-24)
+                    put_blk(o, 0, 0x0001u, 0xFFFFu, 0xFFFFFFFFu, 0x00u);
+                    put_blk(o, 1, 0x8001u, 0x0000u, 0x00000000u, 0xFFu);
+                    break;
+                case 5: // large d with mixed per-subblock scales (alternating ls=0 and ls=63)
+                    put_blk(o, 0, f16_bits(512.0f), 0xCCCCu, 0xF0F0F0F0u, 0xA5u);
+                    put_blk(o, 1, f16_bits(-256.0f), 0x3333u, 0x0F0F0F0Fu, 0x5Au);
+                    break;
+                case 6: // negative d with asymmetric low/high nibbles (0xF0: lo=-127, hi=+113)
+                    put_blk(o, 0, f16_bits(-0.05f), 0x5555u, 0x76543210u, 0xF0u);
+                    put_blk(o, 1, f16_bits(0.05f), 0xAAAAu, 0xFEDCBA98u, 0x0Fu);
+                    break;
+                default: // varied scales across all 8 sub-blocks
+                    put_blk(o, 0, f16_bits(0.03f), 0xE4B1u, 0x13579BDFu, 0x3Cu);
+                    put_blk(o, 1, f16_bits(-0.03f), 0x1B4Eu, 0x2468ACE0u, 0xC3u);
+                    break;
+                }
+            }
+            std::vector<float> edge_f32(size_t(8) * eni);
+            ggml_get_type_traits(GGML_TYPE_IQ4_XS)->to_float(edge_w.data(), edge_f32.data(), edge_f32.size());
+            std::vector<float> edge_ref8(size_t(8) * 8);
+            for (int r = 0; r < 8; ++r)
+                for (int o = 0; o < 8; ++o) {
+                    double acc = 0.0;
+                    for (int i = 0; i < eni; ++i)
+                        acc += double(edge_f32[size_t(o) * eni + i]) * ixq[size_t(r) * eni + i];
+                    edge_ref8[size_t(r) * 8 + o] = float(acc);
+                }
+            Buffer dew(edge_w.size());
+            dew.put(edge_w.data(), edge_w.size());
+            for (int eno : {eno_fast, eno_mma}) {
+                for (int rows : {2, 3, 4, 5, 8}) {
+                    const size_t out_n = size_t(rows) * eno;
+                    std::vector<float> init(out_n + kPad, NAN);
+                    for (int p = 0; p < kPad; ++p) init[out_n + p] = kGuard;
+                    Buffer dy(init.size() * 4);
+                    dy.put(init.data(), init.size() * 4);
+                    k::native_mmvq(GGML_TYPE_IQ4_XS, dew.ptr, iqx.ptr, dy.as(), eni, eno, rows, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto got_full = dy.read(init.size());
+                    int oob = 0;
+                    for (int p = 0; p < kPad; ++p) if (got_full[out_n + p] != kGuard) ++oob;
+                    if (oob) { std::printf("FAIL: iq4_xs edge no=%d r=%d wrote %d OOB guard floats\n", eno, rows, oob); bad += oob; }
+                    std::vector<float> got(got_full.begin(), got_full.begin() + ptrdiff_t(out_n));
+                    std::vector<float> ref(out_n);
+                    for (int r = 0; r < rows; ++r)
+                        for (int o = 0; o < eno; ++o)
+                            ref[size_t(r) * eno + o] = edge_ref8[size_t(r) * 8 + (o % 8)];
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "iq4_xs edge no=%d r=%d", eno, rows);
+                    bad += compare(got, ref, lbl, 1e-3f);
+                }
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+        }
+        // (5) Metal graph capture & replay for IQ4_XS (fast_r2 at r=2, mma256 at r=4, indexed + kind=9)
+        {
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+            p::metal_detail::set_m5_decode_for_test(-1);
+            p::metal_detail::set_iq4xs_fast_for_test(1);
+            const int gno = 2051;
+            for (int rows : {2, 4}) {
+                const size_t out_n = size_t(rows) * gno;
+                Buffer gqx(k::native_q8_1_bytes(ni, rows));
+                Buffer dy(out_n * 4), out_chk(out_n * 4);
+                std::vector<float> zeros(out_n, 0.0f);
+                dy.put(zeros.data(), out_n * 4);
+                out_chk.put(zeros.data(), out_n * 4);
+                ck(g::begin_capture(stream));
+                k::native_quantize_q8_1(dix.as(), gqx.ptr, ni, rows, stream);
+                k::native_mmvq(GGML_TYPE_IQ4_XS, dw.ptr, gqx.ptr, dy.as(), ni, gno, rows, stream);
+                p::axpy(dy.as(), 1.0f, out_chk.as(), int64_t(out_n), false, stream);
+                g::Graph gr = nullptr;
+                ck(g::end_capture(stream, &gr));
+                g::GraphExec ex = nullptr;
+                ck(g::graph_instantiate(&ex, gr));
+                g::graph_destroy(gr);
+                ck(g::graph_launch(ex, stream));
+                ck(g::stream_synchronize(stream));
+                ck(g::graph_exec_destroy(ex));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "iq4_xs graph dense no=%d r=%d", gno, rows);
+                bad += compare(out_chk.read(out_n), ref_slice(0, gno, rows, 0), lbl, 1e-3f);
+            }
+            // Graph capture for kind=0 indexed and kind=9 fused projections
+            {
+                const int rows = 4, gno_i = 2051;
+                std::vector<int32_t> rids(gno_i);
+                for (int o = 0; o < gno_i; ++o) rids[size_t(o)] = (gno_i - 1 - o);
+                Buffer drids(size_t(gno_i) * 4);
+                drids.put(rids.data(), size_t(gno_i) * 4);
+                const size_t out_n = size_t(rows) * gno_i;
+                Buffer gqx(k::native_q8_1_bytes(ni, rows));
+                Buffer dy(out_n * 4), out_chk(out_n * 4);
+                std::vector<float> zeros(out_n, 0.0f);
+                dy.put(zeros.data(), out_n * 4);
+                out_chk.put(zeros.data(), out_n * 4);
+                ck(g::begin_capture(stream));
+                k::native_quantize_q8_1(dix.as(), gqx.ptr, ni, rows, stream);
+                p::mmvq_rows_indexed(GGML_TYPE_IQ4_XS, dw.ptr, drids.as<int32_t>(), gqx.ptr, dy.as(), ni, gno_i, rows, stream);
+                p::axpy(dy.as(), 1.0f, out_chk.as(), int64_t(out_n), false, stream);
+                g::Graph gr = nullptr;
+                ck(g::end_capture(stream, &gr));
+                g::GraphExec ex = nullptr;
+                ck(g::graph_instantiate(&ex, gr));
+                g::graph_destroy(gr);
+                ck(g::graph_launch(ex, stream));
+                ck(g::stream_synchronize(stream));
+                ck(g::graph_exec_destroy(ex));
+                std::vector<float> ref(out_n);
+                for (int r = 0; r < rows; ++r)
+                    for (int o = 0; o < gno_i; ++o)
+                        ref[size_t(r) * gno_i + o] = ref_base[size_t(r) * max_no + size_t(rids[size_t(o)])];
+                bad += compare(out_chk.read(out_n), ref, "iq4_xs graph indexed no=2051 r=4", 1e-3f);
+            }
+            {
+                const int rows = 4, n0 = 1025, n1 = 1026;
+                Buffer gqx(k::native_q8_1_bytes(ni, rows));
+                Buffer dy0(size_t(rows) * n0 * 4), dy1(size_t(rows) * n1 * 4);
+                Buffer c0(size_t(rows) * n0 * 4), c1(size_t(rows) * n1 * 4);
+                std::vector<float> z0(size_t(rows) * n0, 0.0f), z1(size_t(rows) * n1, 0.0f);
+                dy0.put(z0.data(), z0.size() * 4); c0.put(z0.data(), z0.size() * 4);
+                dy1.put(z1.data(), z1.size() * 4); c1.put(z1.data(), z1.size() * 4);
+                k::NativeMmvqMany m{};
+                m.count = 2;
+                m.w[0] = dw.ptr; m.w[1] = static_cast<uint8_t*>(dw.ptr) + size_t(n0) * rb;
+                m.x_q8_1[0] = gqx.ptr; m.x_q8_1[1] = gqx.ptr;
+                m.y[0] = dy0.as(); m.y[1] = dy1.as();
+                m.n_out[0] = n0; m.n_out[1] = n1;
+                ck(g::begin_capture(stream));
+                k::native_quantize_q8_1(dix.as(), gqx.ptr, ni, rows, stream);
+                k::native_mmvq_many_rows(GGML_TYPE_IQ4_XS, m, ni, rows, stream);
+                p::axpy(dy0.as(), 1.0f, c0.as(), int64_t(z0.size()), false, stream);
+                p::axpy(dy1.as(), 1.0f, c1.as(), int64_t(z1.size()), false, stream);
+                g::Graph gr = nullptr;
+                ck(g::end_capture(stream, &gr));
+                g::GraphExec ex = nullptr;
+                ck(g::graph_instantiate(&ex, gr));
+                g::graph_destroy(gr);
+                ck(g::graph_launch(ex, stream));
+                ck(g::stream_synchronize(stream));
+                ck(g::graph_exec_destroy(ex));
+                bad += compare(c0.read(z0.size()), ref_slice(0, n0, rows, 0), "iq4_xs graph kind=9 {1025,1026} r=4 m0", 1e-3f);
+                bad += compare(c1.read(z1.size()), ref_slice(n0, n1, rows, 0), "iq4_xs graph kind=9 {1025,1026} r=4 m1", 1e-3f);
+            }
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+        }
+        // (6) Rollback switch STRATA_METAL_IQ4XS_FAST=0 parity on Apple10 > 24 GiB (falls back cleanly to poly_mulr2_iq4_xs_1)
+        {
+            auto t20 = p::metal_detail::hw_topo();
+            t20.is_apple10 = true;
+            t20.is_apple11 = false;
+            t20.gpu_gen = 17;
+            t20.gpu_cores = 20;
+            t20.host_ram_bytes = uint64_t(64) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&t20);
+            p::metal_detail::set_m5_decode_for_test(1);
+            p::metal_detail::set_iq4xs_fast_for_test(0);
+            if (p::metal_detail::metal_iq4xs_fast_enabled()) {
+                std::printf("FAIL: iq4_xs fast expected OFF on Apple10 with STRATA_METAL_IQ4XS_FAST=0\n");
+                ++bad;
+            }
+            for (int no : {257, 2051})
+                for (int rows : {2, 3, 4, 8})
+                    check_dense(no, rows, "iq4_xs rollback=0");
+            const int n0 = 1025, n1 = 1026, rows = 4;
+            Buffer dy0(size_t(rows) * n0 * 4), dy1(size_t(rows) * n1 * 4);
+            k::NativeMmvqMany m{};
+            m.count = 2;
+            m.w[0] = dw.ptr; m.w[1] = static_cast<uint8_t*>(dw.ptr) + size_t(n0) * rb;
+            m.x_q8_1[0] = iqx.ptr; m.x_q8_1[1] = iqx.ptr;
+            m.y[0] = dy0.as(); m.y[1] = dy1.as();
+            m.n_out[0] = n0; m.n_out[1] = n1;
+            k::native_mmvq_many_rows(GGML_TYPE_IQ4_XS, m, ni, rows, stream);
+            ck(g::stream_synchronize(stream));
+            bad += compare(dy0.read(size_t(rows) * n0), ref_slice(0, n0, rows, 0), "iq4_xs rollback=0 kind=9 m0", 1e-3f);
+            bad += compare(dy1.read(size_t(rows) * n1), ref_slice(n0, n1, rows, 0), "iq4_xs rollback=0 kind=9 m1", 1e-3f);
+            p::metal_detail::set_iq4xs_fast_for_test(-1);
+        }
+    }
+
+    bad += test_fused_norm_and_dense_gu(stream);
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_synchronize(stream));ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;
 }

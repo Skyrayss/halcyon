@@ -42,7 +42,6 @@ private:
     struct Batch {
         const std::function<void(int)>* fn;
         int n;
-        int e_tail_guard = 0;
         alignas(64) std::atomic<int> next{0};
         alignas(64) std::atomic<int> left{0};
     };
@@ -52,12 +51,10 @@ private:
         std::atomic<int> on{0};
     };
     void loop(int i);
-    static bool drain(Batch& b, bool is_e = false);
+    static bool drain(Batch& b);
 
     std::vector<std::thread> th_;
     std::vector<Busy> busy_;                     ///< a worker's Busy
-    std::vector<uint8_t> is_e_;                  ///< 1 if worker i runs on an efficiency core
-    int e_tail_guard_ = 0;                       ///< tail tasks reserved for P-cores
     alignas(64) std::atomic<Batch*> cur_{nullptr};   ///< every idle worker reads it in a loop
     alignas(64) std::atomic<int> sleepers_{0};
     std::mutex one_;                             ///< one batch at a time: on several cards, each card's thread posts
@@ -96,6 +93,11 @@ public:
 
     void start(const std::function<void()>& fn);
     void finish();
+    /// Non-blocking completion check synchronized via acquire-release with Aside::loop()'s
+    /// done_.store(..., std::memory_order_release).
+    bool done() const noexcept {
+        return done_.load(std::memory_order_acquire) == posted_.load(std::memory_order_relaxed);
+    }
 
 private:
     void loop();
@@ -141,6 +143,26 @@ CpuDotX4 cpu_dot_x4(int type);
 /// The several-activation-rows dot selected for CPU experts, including PolyStrata's own kernels.
 quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept;
 
+/// PolyStrata's MXFP4 AVX-512 expert kernels (cpu_mxfp4_avx512.cpp); null on other CPU ISAs.
+using Mxfp4RowsScalesFn = void (*)(int n, int rows, float* s, const void* w, const void* const* a,
+                                  const float* const* dy);
+using Mxfp4X2RowsPrepFn = void (*)(int n, int rows, float* s0, float* s1, const void* w_base, size_t row_bytes,
+                                  const void* const* qpack, const float* const* dy, const void* const* seeds);
+using Mxfp4PrepFn = void (*)(int n, int rows, const void* const* a, uint8_t* const* qpack, float* const* dy,
+                             void* const* seeds);
+using Mxfp4X2RowsSignFn = void (*)(int n, int rows, float* s0, float* s1, const void* w_base, size_t row_bytes,
+                                    const void* const* qpack, const float* const* dy);
+using Mxfp4PrepSignFn = void (*)(int n, int rows, const void* const* a, uint8_t* const* qpack, float* const* dy);
+
+/// A weight row against several Q8_0 activation rows with precomputed float block scales.
+Mxfp4RowsScalesFn cpu_dot_rows_scales(quant::Type type, quant::Arith arith) noexcept;
+/// Two weight rows sharing prepared Q8_0 activations (+12 bias seed kernel).
+Mxfp4X2RowsPrepFn cpu_x2_rows_prep(quant::Type type, quant::Arith arith) noexcept;
+Mxfp4PrepFn cpu_mxfp4_prep(quant::Arith arith) noexcept;
+/// Two weight rows with the sign trick (packed codes and scales only).
+Mxfp4X2RowsSignFn cpu_x2_rows_sign(quant::Type type, quant::Arith arith) noexcept;
+Mxfp4PrepSignFn cpu_mxfp4_prep_sign(quant::Arith arith) noexcept;
+
 /// For each of `rows` tokens, with n_embd values of x and of out each:
 /// out = sum over the token's experts of weight * down(silu(min(gate x, limit)) * clamp(up x, -limit, limit)),
 /// or with `gelu` of weight * down(gelu(gate x) * up x), in the tanh form of GELU the GPU experts compute, or with
@@ -154,6 +176,7 @@ quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept;
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile = nullptr, const uint8_t* late = nullptr,
-                 const std::function<void(int)>* wait = nullptr, float situ_beta = 0.f, float situ_lb = 0.f);
+                 const std::function<void(int)>* wait = nullptr, float situ_beta = 0.f, float situ_lb = 0.f,
+                 bool ungated_sqrelu = false);
 
 }  // namespace strata::poly

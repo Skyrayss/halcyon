@@ -1,0 +1,1589 @@
+// src/poly/cuda_hw_topo.hpp - CUDA physical topology probe, strict hardware-tier whitelist,
+// centralized CudaTierDefaults, lock-free active defaults snapshot, and STRATA_CUDA_AUTOTUNE
+// escape hatch. Pure C++17 header with zero CUDA or platform headers.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <stdexcept>
+#include <string>
+
+namespace strata::poly::cuda_detail {
+
+struct CudaHwTopo {
+    int sm_major = 0;
+    int sm_minor = 0;
+    int sm_count = 0;
+    uint64_t total_vram_bytes = 0;
+    uint64_t host_ram_bytes = 0;
+    bool is_windows = false;
+    bool is_wddm = false;              // on Windows: cudaDevAttrTCCDriver == 0; on Linux: true under WSL2 (/dev/dxg)
+    bool cpu_has_avx512_vnni = false;  // runtime x86 CPUID probe; false on non-x86
+    int cuda_runtime_ver = 0;
+    int cuda_driver_ver = 0;
+    std::string device_name;
+};
+
+struct CudaTierContext {
+    bool all_cached = false;
+    bool split = false;  // true for multi-GPU (--layer-split or --expert-gpu >= 0)
+    bool dump = false;
+    bool kv_nvfp4 = false;
+    bool kv_block_cache = false;
+    bool hc_fp8 = false;
+    bool ple_direct = false;
+    int batch = 0;
+    uint64_t free_vram_bytes = 0;
+};
+
+/// True when the engine uses more than one GPU (--layer-split or --expert-gpu >= 0),
+/// which is excluded from single-GPU hardware-tier autotune.
+inline bool is_cuda_multi_gpu(bool split, int expert_gpu) noexcept {
+    return split || expert_gpu >= 0;
+}
+
+/// Linux CUDA UMA free-memory floor: on unified memory systems, `cudaMemGetInfo()` reports Linux
+/// `MemFree` (excluding reclaimable page cache), which can dip artificially low and trigger spurious
+/// multi-resident GPU pool evictions. When `uma_guard_on` is true and `host_avail_b` (`MemAvailable`)
+/// is positive, floors `cuda_free_b` at `min(*host_avail_b, cuda_total_b)`.
+/// Returns `cuda_free_b` unchanged when `!uma_guard_on` (discrete GPUs, Windows, opt-in OFF).
+inline size_t cuda_uma_effective_free_bytes(size_t cuda_free_b, size_t cuda_total_b,
+                                            std::optional<uint64_t> host_avail_b,
+                                            bool uma_guard_on) noexcept {
+    if (!uma_guard_on || !host_avail_b || *host_avail_b == 0) return cuda_free_b;
+    const uint64_t capped = std::min<uint64_t>(*host_avail_b, static_cast<uint64_t>(cuda_total_b));
+    return std::max<size_t>(cuda_free_b, static_cast<size_t>(capped));
+}
+
+/// Pure tri-state env parser for STRATA_POLY_CUDA_UMA_DROP:
+///   0 = OFF (default: nullptr, empty, "0", "off", "false", "no", or unrecognized/out-of-range)
+///   1 = ON  ("1", "on", "true", "yes", ASCII case-insensitive): clamp integrated Linux CUDA UMA free memory
+///           to MemAvailable, skip eager full-context KV pre-map under --kv-grow, and drop dense page cache
+///           (forcing posix_fadvise when MemAvailable < 16 GiB)
+///   2 = FORCE ("2"): same as 1 plus always force posix_fadvise eviction for uploaded tensors / cached experts
+inline int parse_cuda_uma_drop_mode(const char* v) noexcept {
+    if (!v || !*v) return 0;
+    auto eq = [&](const char* lit) noexcept {
+        for (size_t i = 0;; ++i) {
+            unsigned char a = static_cast<unsigned char>(v[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            if (b == 0) return true;
+        }
+    };
+    if (eq("2")) return 2;
+    if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
+    return 0;
+}
+
+/// Process-cached STRATA_POLY_CUDA_UMA_DROP mode (0 = off default, 1 = on, 2 = force drop).
+/// Always returns 0 on non-Linux or non-CUDA builds.
+int cuda_uma_drop_mode() noexcept;
+
+/// Per-device cached check for integrated unified-memory CUDA GPUs (cudaDevAttrIntegrated != 0).
+/// Always returns false on non-Linux or non-CUDA builds, and on discrete NVIDIA GPUs.
+bool is_cuda_uma(int dev) noexcept;
+
+/// Clamps `free_b` using Linux `MemAvailable` for the active CUDA device when STRATA_POLY_CUDA_UMA_DROP != 0,
+/// `is_cuda_uma(cur_dev)` is true, and `--vram-physical` is inactive. Strict no-op otherwise.
+size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b) noexcept;
+
+// ---- Strict verified hardware-tier whitelist predicates (zero extrapolation to unmeasured tiers) ----
+
+/// Opt-in Windows 11 8 GiB WDDM Blackwell low-RAM tier (sm_120, 7..10 GiB VRAM, >= 12 GiB host RAM, partial cache).
+/// Activated only when `low_ram_opt_in` (STRATA_CUDA_WIN8G_LOW_RAM=1) is explicitly set.
+inline bool is_cuda_sm120_8g_wddm_16g_tier(const CudaHwTopo& t, const CudaTierContext& ctx,
+                                           bool low_ram_opt_in) noexcept {
+    return low_ram_opt_in && t.is_windows && t.is_wddm && !ctx.all_cached && !ctx.split &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(7) << 30) &&
+           t.total_vram_bytes <= (uint64_t(10) << 30) &&
+           t.host_ram_bytes >= (uint64_t(12) << 30);
+}
+
+/// Verified Windows 11 8 GiB WDDM Blackwell tier (sm_120, 7..10 GiB VRAM, >= 28 GiB host RAM, partial cache).
+inline bool is_cuda_sm120_8g_wddm_tier(const CudaHwTopo& t, const CudaTierContext& ctx) noexcept {
+    return t.is_windows && t.is_wddm && !ctx.all_cached && !ctx.split &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(7) << 30) &&
+           t.total_vram_bytes <= (uint64_t(10) << 30) &&
+           t.host_ram_bytes >= (uint64_t(28) << 30);
+}
+
+/// Verified Linux 96 GiB Blackwell tier (sm_120, >= 80 GiB VRAM, all_cached, non-split).
+inline bool is_cuda_sm120_96g_linux_tier(const CudaHwTopo& t, const CudaTierContext& ctx) noexcept {
+    return !t.is_windows && !t.is_wddm && ctx.all_cached && !ctx.split &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(80) << 30);
+}
+
+/// Verified Linux 24 GiB Ada Lovelace tier hardware predicate (sm_89, >= 100 SMs, 20..28 GiB VRAM, non-Windows/WDDM).
+/// Excludes unmeasured 24 GiB Ada workstation/datacenter cards (e.g. L4=58 SMs, RTX 4500 Ada=60 SMs).
+inline bool is_cuda_sm89_24g_linux_hw(const CudaHwTopo& t) noexcept {
+    return !t.is_windows && !t.is_wddm &&
+           t.sm_major == 8 && t.sm_minor == 9 &&
+           t.sm_count >= 100 &&
+           t.total_vram_bytes >= (uint64_t(20) << 30) &&
+           t.total_vram_bytes <= (uint64_t(28) << 30);
+}
+
+/// Verified Linux 24 GiB Ada Lovelace resident tier (sm_89, 20..28 GiB VRAM, all_cached, non-split).
+inline bool is_cuda_sm89_24g_linux_resident_tier(const CudaHwTopo& t, const CudaTierContext& ctx) noexcept {
+    return is_cuda_sm89_24g_linux_hw(t) && ctx.all_cached && !ctx.split;
+}
+
+/// Verified Linux 24 GiB Ada Lovelace partial-cache tier (sm_89, 20..28 GiB VRAM, !all_cached, non-split).
+inline bool is_cuda_sm89_24g_linux_partial_tier(const CudaHwTopo& t, const CudaTierContext& ctx) noexcept {
+    return is_cuda_sm89_24g_linux_hw(t) && !ctx.all_cached && !ctx.split;
+}
+
+/// Early pre-allocation predicate for verified Linux 24 GiB Ada Lovelace hardware (non-split).
+inline bool is_cuda_sm89_24g_linux_early(const CudaHwTopo& t, bool split) noexcept {
+    return is_cuda_sm89_24g_linux_hw(t) && !split;
+}
+
+/// Early pre-allocation predicate for verified Linux 96 GiB Blackwell hardware (non-split, partial_cache_expected == false).
+/// Only early-load fields needed before `fill_expert_cache()` / `alloc()` finalize (`vmm_big_pool`, `mtp_bf16_to_q8`,
+/// `cuda_kv_cow`, `gr_norm_q8_fused`, `align_cache_every`, and `default_prompt_batch`) are enabled here so partial-cache
+/// models never receive 96G resident-only defaults.
+inline bool is_cuda_sm120_96g_linux_early(const CudaHwTopo& t, bool split, bool partial_cache_expected) noexcept {
+    return !t.is_windows && !t.is_wddm && !split && !partial_cache_expected &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(80) << 30);
+}
+
+/// Early pre-allocation predicate for opt-in Windows 11 8 GiB WDDM Blackwell low-RAM tier.
+inline bool is_cuda_sm120_8g_wddm_16g_early(const CudaHwTopo& t, bool split, bool partial_cache_expected,
+                                            bool low_ram_opt_in) noexcept {
+    return low_ram_opt_in && t.is_windows && t.is_wddm && !split && partial_cache_expected &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(7) << 30) &&
+           t.total_vram_bytes <= (uint64_t(10) << 30) &&
+           t.host_ram_bytes >= (uint64_t(12) << 30);
+}
+
+/// Early pre-allocation predicate for flags needed before all_cached() is finalized
+/// (VMM_BIG_POOL, IDX_POOL_FP16, IDX_POOL_FP16_TC, draft_cache_boost, MIRROR=0, READ_AHEAD=0,
+/// DEMOTE_RECLAIM, STAGE_LEND_DECODE, PLE_GLOBAL_PREFETCH, DENSE_TC_SKIP_OUTPUT_NOTE,
+/// GR_NORM_Q8_FUSED, HC_FP8_GR_OPT).
+/// Requires `partial_cache_expected == true` (e.g. device weight bytes > estimated usable VRAM budget)
+/// so early partial-cache defaults never leak onto small all_cached models loaded on 8 GiB WDDM GPUs.
+inline bool is_cuda_sm120_8g_wddm_early(const CudaHwTopo& t, bool split, bool partial_cache_expected) noexcept {
+    return t.is_windows && t.is_wddm && !split && partial_cache_expected &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(7) << 30) &&
+           t.total_vram_bytes <= (uint64_t(10) << 30) &&
+           t.host_ram_bytes >= (uint64_t(28) << 30);
+}
+
+/// Centralized, declarative per-tier defaults for CUDA Bucket A features.
+/// All fields default-initialize to the exact pre-Phase-4 origin/main baseline.
+struct CudaTierDefaults {
+    // Win8G merged Bucket A fields (sm120-8g-wddm-32g)
+    int win_mirror_default = -1;       // -1 = legacy default; 0 = disable bounce-only win_direct mirror
+    int win_read_ahead_default = -1;   // -1 = legacy Auto; 0 = Off; 1 = ForceOn
+    float draft_cache_boost = 0.0f;    // 0.0f = legacy default (1.0f); 2.0f on sm120-8g-wddm
+    bool bell_spin_backoff = false;    // STRATA_POLY_BELL_SPIN_BACKOFF
+    bool idx_pool_fp16 = false;        // STRATA_POLY_IDX_POOL_FP16 (always coupled with idx_pool_fp16_tc)
+    bool idx_pool_fp16_tc = false;     // STRATA_POLY_IDX_POOL_FP16_TC
+    bool demote_reclaim = false;       // STRATA_POLY_DEMOTE_RECLAIM
+    bool vmm_big_pool = false;         // STRATA_POLY_VMM_BIG_POOL
+    bool stage_rest_coalesce = false;  // STRATA_POLY_STAGE_REST_COALESCE
+    bool nvfp4_swiglu_fuse = false;    // STRATA_POLY_NVFP4_SWIGLU_FUSE
+    bool ple_global_prefetch = false;  // STRATA_PLE_GLOBAL_PREFETCH (only active when ctx.ple_direct)
+    bool qsa_pair_nvfp4 = false;       // STRATA_POLY_QSA_PAIR_NVFP4
+    bool qsa_pair_q8 = false;          // STRATA_POLY_QSA_PAIR_Q8
+    bool stage_lend_decode = false;    // STRATA_POLY_STAGE_LEND_DECODE
+    bool q8_tma_bk64 = false;          // STRATA_POLY_Q8_TMA_BK64
+    bool nvfp4_fast = true;            // STRATA_POLY_NVFP4_FAST (pre-Phase-4 baseline is ON on origin/main)
+    bool fast_topp = false;            // STRATA_POLY_FAST_TOPP
+
+    // 96G Linux & cross-tier Bucket A fields
+    int pinned_row_ring_mib = 0;       // STRATA_POLY_PINNED_ROW_RING (64 on sm120-96g-linux)
+    bool cuda_gr_planes_mma = false;   // STRATA_POLY_CUDA_GR_PLANES_MMA
+    bool q8p_wide_tc = false;          // STRATA_POLY_Q8P_WIDE_TC
+    bool cuda_bf16_wide_gemv = false;  // STRATA_POLY_CUDA_BF16_WIDE_GEMV
+    bool cuda_moe_tiled = false;       // STRATA_POLY_CUDA_MOE_TILED
+    bool cuda_indirect_graph = false;  // STRATA_POLY_CUDA_INDIRECT_GRAPH
+
+    // Phase 4b/4c graduated Bucket A boolean fields (bits 19..44)
+    bool lazy_kv_compact = false;           // STRATA_POLY_LAZY_KV_COMPACT
+    bool cuda_canon_wkey = false;           // STRATA_POLY_CUDA_CANON_WKEY
+    bool wide_fast_n32 = false;             // STRATA_POLY_WIDE_FAST_N32
+    bool gpu_topk = false;                  // STRATA_POLY_GPU_TOPK
+    bool bco_warm_resume = false;           // STRATA_POLY_BCO_WARM_RESUME
+    bool cuda_draft_graph = false;          // STRATA_POLY_CUDA_DRAFT_GRAPH
+    bool cuda_step_r64 = false;             // STRATA_POLY_CUDA_STEP_R64
+    bool cuda_gpu_embed = false;            // STRATA_POLY_CUDA_GPU_EMBED
+    bool cuda_bf16_tc_decode = false;       // STRATA_POLY_CUDA_BF16_TC_DECODE
+    bool cuda_moe_agg = false;              // STRATA_POLY_CUDA_MOE_AGG
+    bool cuda_agg_embed_bcast = false;      // STRATA_POLY_CUDA_AGG_EMBED_BCAST
+    bool cuda_agg_async_return = false;     // STRATA_POLY_CUDA_AGG_ASYNC_RETURN
+    bool cuda_agg_defer_save = false;       // STRATA_POLY_CUDA_AGG_DEFER_SAVE
+    bool nvfp4_down_scatter = false;        // STRATA_POLY_NVFP4_DOWN_SCATTER
+    bool bulk_pin_mirror = false;           // STRATA_POLY_BULK_PIN_MIRROR
+    bool bell_prearm = false;               // STRATA_POLY_BELL_PREARM
+    bool draft_graph = false;               // STRATA_POLY_DRAFT_GRAPH
+    bool dense_q8_requant = false;          // STRATA_POLY_DENSE_Q8_REQUANT
+    bool cuda_gr_prefill_opt = false;       // STRATA_POLY_CUDA_GR_PREFILL_OPT
+    bool cpu_nvfp4_avx512 = false;          // STRATA_POLY_CPU_NVFP4_AVX512
+    bool host_ram_guard_opt = false;        // STRATA_POLY_HOST_RAM_GUARD_OPT
+    bool dense_tc_skip_output_note = false; // STRATA_POLY_DENSE_TC_SKIP_OUTPUT_NOTE
+    bool gr_q8_down_inject_pair = false;    // STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR
+    bool gr_norm_q8_fused = false;          // STRATA_POLY_GR_NORM_Q8_FUSED
+    bool hc_fp8_gr_opt = false;             // STRATA_POLY_HC_FP8_GR_OPT
+    bool hc_fp8_up_tc = false;              // STRATA_POLY_HC_FP8_UP_TC
+
+    // Phase 4d graduated sm120-96g-linux Bucket A boolean fields (bits 45..51)
+    bool cuda_kv_cow = false;               // STRATA_POLY_CUDA_KV_COW
+    bool cuda_copy_seq_batch = false;       // STRATA_POLY_CUDA_COPY_SEQ_BATCH
+    bool mtp_bf16_to_q8 = false;            // STRATA_POLY_MTP_BF16_TO_Q8
+    bool cuda_moe_hybrid_tc = false;        // STRATA_POLY_CUDA_MOE_HYBRID_TC
+    bool coalesce_warm_unread = false;      // STRATA_COALESCE_WARM_UNREAD
+    bool cuda_fuse_sh_gate_wide = false;    // STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE
+    bool wide_fast_n64 = false;             // STRATA_POLY_WIDE_FAST_N64
+    bool cuda_moe_iq3s_tc = false;          // STRATA_POLY_CUDA_MOE_IQ3S_TC
+
+    // Graduated sm120-96g-linux lossless Bucket A boolean fields (bits 54..57)
+    bool cuda_qsa_topk_v2 = false;          // STRATA_POLY_QSA_TOPK_V2
+    bool cuda_qsa_shared_pfx = false;       // STRATA_POLY_QSA_SHARED_PFX
+    bool cuda_draft_rows_graph = false;     // STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH
+    bool bco_cold_prefix_split = false;     // STRATA_POLY_BCO_COLD_PREFIX_SPLIT
+
+    // Graduated sm120-8g-wddm-32g lossless Bucket A boolean fields (bits 58..60)
+    bool cpu_iq3_fast_vbmi = false;         // STRATA_POLY_CPU_IQ3_FAST_VBMI
+    bool cuda_agg_async_stage = false;      // STRATA_POLY_CUDA_AGG_ASYNC_STAGE
+    bool qsa_gather_epoch_reuse = false;    // STRATA_POLY_QSA_GATHER_EPOCH_REUSE
+
+    // Graduated sm89-24g-linux-resident lossless Bucket A boolean fields (bit 61)
+    bool cuda_pinned_park = false;          // STRATA_POLY_CUDA_PINNED_PARK
+
+    // Opt-in sm120-8g-wddm-16g low-RAM Bucket A boolean fields (bit 62)
+    bool win_low_ram_policy = false;        // Active sm120-8g-wddm-16g low-RAM reclaim/budget policy
+
+    // Graduated sm120-96g-linux prefill Bucket A boolean fields (bit 63, flags_hi bit 0 / logical bit 64)
+    bool align_cache_every = false;         // STRATA_POLY_ALIGN_CACHE_EVERY (bit 63)
+    bool nvfp4_gpu_group = false;           // STRATA_POLY_NVFP4_GPU_GROUP (flags_hi bit 0 / logical bit 64)
+
+    // Graduated sm120-8g-wddm-32g K-quant MoE prefill + Cold-R1 + VMM in-place resize Bucket A boolean fields (flags_hi bits 1..4 / logical bits 65..68)
+    bool cuda_moe_kquant_tc = false;        // STRATA_POLY_CUDA_MOE_KQUANT_TC (flags_hi bit 1 / logical bit 65)
+    bool win_read_cached_normal = false;    // STRATA_POLY_WIN_READ_CACHED_NORMAL (flags_hi bit 2 / logical bit 66)
+    bool cuda_agg_async_overlap = false;    // STRATA_POLY_CUDA_AGG_ASYNC_OVERLAP (flags_hi bit 3 / logical bit 67)
+    bool cuda_vmm_inplace_resize = false;   // STRATA_POLY_CUDA_VMM_INPLACE_RESIZE (flags_hi bit 4 / logical bit 68)
+
+    // Graduated sm120-96g-linux Blackwell decode Bucket A boolean fields (flags_hi bits 5..6 / logical bits 69..70)
+    bool cuda_moe_nvfp4_fused_aux = false;  // STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX (flags_hi bit 5 / logical bit 69)
+    bool solo_leviathan_dcut = false;       // STRATA_POLY_LEVIATHAN_DCUT (flags_hi bit 6 / logical bit 70)
+
+    // Graduated sm120-8g-wddm-32g BCO C=2 multi-wave + token-aggregated BCO Bucket A boolean fields (flags_hi bits 7..8 / logical bits 71..72)
+    bool cuda_agg_bco = false;              // STRATA_POLY_CUDA_AGG_BCO (flags_hi bit 7 / logical bit 71)
+    bool bco_multi_wave = false;            // STRATA_POLY_BCO_MULTI_WAVE (flags_hi bit 8 / logical bit 72)
+
+    // Graduated sm120-8g-wddm-32g partial-cache decode & hot-pin swap Bucket A boolean fields (flags_hi bits 9..10 / logical bits 73..74)
+    bool bulk_pin_hot_rank = false;         // Hot-ranked bulk_pin_mirror cold-expert selection (flags_hi bit 9 / logical bit 73)
+    bool direct_bulk_swap = false;          // Direct bulk_pin_ H2D swap enqueue + draft-window budget + decay-before-add (flags_hi bit 10 / logical bit 74)
+
+    // Graduated sm120-96g-linux solo decode & side-stream overlap Bucket A boolean fields (flags_hi bits 11..13 / logical bits 75..77)
+    bool cuda_window_full_graph = false;    // Single-graph CUDA window(t) + warmed inline PLE (flags_hi bit 11 / logical bit 75)
+    bool cuda_shexp_side_overlap = false;   // High-priority side_st_ moe_shared // moe_card overlap (flags_hi bit 12 / logical bit 76)
+    bool cuda_gdn_mid_chain = false;        // Persistent 1-kernel GDN mid-chain (flags_hi bit 13 / logical bit 77)
+
+    // Graduated sm120-96g-linux Blackwell Solo Prefill Rocket Bucket A boolean fields (flags_hi bits 14..18 / logical bits 78..82)
+    bool prefill_q8_fuse = false;           // STRATA_POLY_CUDA_PREFILL_FUSE_Q8P (flags_hi bit 14 / logical bit 78)
+    bool prefill_bf16_act = false;          // STRATA_POLY_CUDA_PREFILL_BF16_ACT (flags_hi bit 15 / logical bit 79)
+    bool nvfp4_scatter_strip = false;       // STRATA_POLY_NVFP4_SCATTER_STRIP (flags_hi bit 16 / logical bit 80)
+    bool nvfp4_x2_sm120 = false;            // SM120 128x128 planar x2 MoE prefill (flags_hi bit 17 / logical bit 81)
+    bool q8_ws_tma_bk128 = false;           // SM120 WS-TMA BK=128 Dense INT8 prefill (flags_hi bit 18 / logical bit 82)
+
+    // Phase 4b/4c graduated Bucket A integer/scalar fields
+    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g, 17408 on sm120-8g-wddm-16g)
+    int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g)
+    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192=auto on sm120-8g-wddm-32g)
+    int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
+    int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g when batch>=2 && kv_block_cache)
+    int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
+    int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
+    int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
+    int default_solo_prompt_batch = 0;      // 0 = off; 16384 on sm120-96g-linux when batch==0 and free VRAM headroom allows
+    int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 1=row, 128, 256)
+    int mtp_draft_tier0_rows = 0;           // 0 = off; 40960 on sm120-8g-wddm-32g (2-tier curated MTP draft vocab)
+    double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
+};
+
+/// Pure policy resolver for CUDA default AngelSpec D-cut min_slope:
+/// returns `d.solo_dcut_min_slope` when `autotune_on && d.solo_dcut_min_slope > 0.0`, else legacy `0.16`.
+inline constexpr double resolve_cuda_default_dcut_min_slope(const CudaTierDefaults& d,
+                                                            bool autotune_on) noexcept {
+    return (autotune_on && d.solo_dcut_min_slope > 0.0) ? d.solo_dcut_min_slope : 0.16;
+}
+
+/// Pure policy resolver for CUDA prompt_batch auto-promotion.
+/// `post_weight_free_bytes` is the post-weight, post-reserve free VRAM headroom (after NVML/UMA clamping).
+inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prompt_batch_explicit,
+                                                     bool dump, int max_context, int auto_pb,
+                                                     bool autotune_on,
+                                                     int batch = 0, int auto_solo_pb = 0,
+                                                     uint64_t post_weight_free_bytes = 0) noexcept {
+    if (dump || prompt_batch_explicit || prompt_batch != 1024 || !autotune_on) {
+        return prompt_batch;
+    }
+    if (batch == 0 && auto_solo_pb > auto_pb) {
+        if (auto_solo_pb >= 16384 && max_context >= 16384 && post_weight_free_bytes >= (uint64_t(30) << 30)) {
+            return 16384;
+        }
+        if (auto_solo_pb >= 8192 && max_context >= 8192 && post_weight_free_bytes >= (uint64_t(18) << 30)) {
+            return 8192;
+        }
+    }
+    if (auto_pb > prompt_batch && max_context >= auto_pb) {
+        return auto_pb;
+    }
+    return prompt_batch;
+}
+
+// ---- Env parsing & rollback API ----
+
+namespace detail {
+inline std::atomic<int>& cuda_autotune_override_ref() noexcept {
+    static std::atomic<int> ov{-1};  // -1 = env, 0 = off, 1 = on
+    return ov;
+}
+}  // namespace detail
+
+/// Parse STRATA_CUDA_AUTOTUNE: nullptr/empty -> default_on (true in Phase 4c);
+/// 1/on/true/yes/auto (ASCII case-insensitive) -> true; 0/off/false/no -> false;
+/// throws std::runtime_error on invalid input.
+inline bool parse_cuda_autotune_env(const char* raw, bool default_on = true) {
+    if (!raw || !*raw) return default_on;
+    std::string s(raw);
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
+    throw std::runtime_error(
+        std::string("invalid STRATA_CUDA_AUTOTUNE (expected 0/1/off/on/true/false/yes/no/auto): ") + raw);
+}
+
+/// Parse STRATA_CUDA_WIN8G_LOW_RAM: trims ASCII whitespace; nullptr/empty -> false;
+/// 1/on/true/yes (ASCII case-insensitive) -> true; 0/off/false/no -> false;
+/// throws std::runtime_error on invalid input.
+bool parse_cuda_win8g_low_ram_env(const char* raw);
+
+/// Global CUDA tier auto-promotion switch (Phase 4c default ON on verified tiers; STRATA_CUDA_AUTOTUNE=0 rolls back).
+inline bool cuda_autotune_enabled() noexcept {
+    const int ov = detail::cuda_autotune_override_ref().load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() noexcept {
+        try {
+            return parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return env_on;
+}
+
+/// Opt-in Windows 8 GiB VRAM + 16 GiB RAM tier switch (default OFF until physical 16 GiB hardware sign-off).
+bool cuda_win8g_low_ram_enabled() noexcept;
+
+/// Eager startup validation for STRATA_CUDA_AUTOTUNE and STRATA_CUDA_WIN8G_LOW_RAM
+/// (throws std::runtime_error on invalid value).
+void cuda_autotune_validate_env();
+
+/// Query total physical host RAM in bytes directly from the OS without initializing CUDA runtime.
+uint64_t cuda_host_total_ram_bytes() noexcept;
+
+/// Pure tri-state boolean parser for a raw string: nullptr/empty -> -1,
+/// 1/on/true/yes (case-insensitive) -> 1, any other non-empty string -> 0.
+inline int parse_optional_bool_str(const char* v) noexcept {
+    if (!v || !*v) return -1;
+    auto eq = [&](const char* lit) noexcept {
+        for (size_t i = 0;; ++i) {
+            unsigned char a = static_cast<unsigned char>(v[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            if (b == 0) return true;
+        }
+    };
+    if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
+    return 0;
+}
+
+/// Shared tri-state boolean env helper: -1 = unset/empty, 1 = truthy (1/on/true/yes), 0 = falsy.
+inline int parse_optional_bool_env(const char* name) noexcept {
+    if (!name || !*name) return -1;
+    return parse_optional_bool_str(std::getenv(name));
+}
+
+/// Process-cached physical CUDA topology for `device` (honors set_cuda_hw_topo_override_for_test()).
+const CudaHwTopo& cuda_hw_topo(int device = 0) noexcept;
+
+/// Resolve full tier defaults for a given hardware topology, settled context, and autotune state.
+inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTierContext& ctx,
+                                           bool autotune, bool low_ram_opt_in = false) noexcept {
+    CudaTierDefaults d{};
+    if (!autotune) return d;
+
+    const bool is_win8g_16g = is_cuda_sm120_8g_wddm_16g_tier(topo, ctx, low_ram_opt_in);
+    if (is_win8g_16g || is_cuda_sm120_8g_wddm_tier(topo, ctx)) {
+        d.win_mirror_default = 0;
+        d.win_read_ahead_default = 0;
+        d.draft_cache_boost = 2.0f;
+        d.bell_spin_backoff = true;
+        d.idx_pool_fp16 = true;
+        d.idx_pool_fp16_tc = true;
+        d.demote_reclaim = true;
+        d.vmm_big_pool = true;
+        d.stage_rest_coalesce = true;
+        d.nvfp4_swiglu_fuse = true;
+        d.ple_global_prefetch = ctx.ple_direct;
+        d.qsa_pair_nvfp4 = true;
+        d.qsa_pair_q8 = true;
+        d.stage_lend_decode = true;
+        d.q8_tma_bk64 = true;
+        d.nvfp4_fast = true;
+        d.fast_topp = true;
+        d.cuda_moe_agg = true;
+        d.cuda_agg_win_outer = 17408;
+        d.cuda_agg_ring_stage = 3;
+        d.cuda_agg_ring_stage_cap_mib = 192;
+        d.cuda_agg_embed_bcast = true;
+        d.cuda_agg_defer_save = true;
+        d.nvfp4_down_scatter = true;
+        d.bell_prearm = true;
+        d.draft_graph = true;
+        d.dense_q8_requant = true;
+        d.cuda_gr_prefill_opt = true;
+        d.cpu_nvfp4_avx512 = topo.cpu_has_avx512_vnni;
+        d.cpu_iq3_fast_vbmi = topo.cpu_has_avx512_vnni;
+        d.cuda_agg_async_stage = true;
+        d.qsa_gather_epoch_reuse = true;
+        d.host_ram_guard_opt = true;
+        d.dense_tc_skip_output_note = true;
+        d.gr_q8_down_inject_pair = true;
+        d.gr_norm_q8_fused = true;
+        d.cuda_moe_iq3s_tc = true;
+        d.hc_fp8_gr_opt = ctx.hc_fp8;
+        d.hc_fp8_up_tc = ctx.hc_fp8;
+        d.ple_win_stride = ctx.ple_direct ? -1 : 0;
+        d.partial_writing_chunk = (ctx.batch >= 2 && ctx.kv_block_cache) ? 4096 : 0;
+        d.lazy_kv_compact = true;
+        d.cuda_canon_wkey = true;
+        if (is_win8g_16g) {
+            d.cuda_agg_async_return = true;  // Preserved on 16 GiB low-RAM tier; sync return on 32 GiB avoids DDR5 contention & follow() stall.
+            d.bulk_pin_mirror = false;  // Strictly OFF on 16 GiB low-RAM tier (zero pinned RAM mirror).
+            d.win_pvm_stage = 1;        // Batched PVM (stage_rest + Engine::stage + plan_ahead ascending sort).
+            d.win_low_ram_policy = true;
+        } else {
+            d.bulk_pin_mirror = true;
+            d.bulk_pin_hot_rank = true;
+            d.direct_bulk_swap = true;
+            d.cuda_gr_planes_mma = true;
+            d.wide_fast_n32 = true;
+            d.cuda_draft_graph = true;
+            d.gpu_topk = true;
+            d.cuda_agg_win_outer = 18432;
+            d.cuda_moe_kquant_tc = true;
+            d.win_read_cached_normal = true;
+            d.cuda_agg_async_overlap = true;
+            d.cuda_vmm_inplace_resize = true;
+            d.bco_cold_prefix_split = true;
+            d.cuda_agg_bco = true;
+            d.bco_multi_wave = true;
+            d.mtp_draft_tier0_rows = 40960;
+        }
+        return d;
+    }
+
+    if (is_cuda_sm120_96g_linux_tier(topo, ctx)) {
+        d.vmm_big_pool = true;
+        d.pinned_row_ring_mib = 64;
+        d.cuda_gr_planes_mma = true;
+        d.q8p_wide_tc = true;
+        d.cuda_bf16_wide_gemv = true;
+        d.cuda_moe_tiled = true;
+        d.cuda_indirect_graph = true;
+        d.fast_topp = true;
+        d.lazy_kv_compact = true;
+        d.cuda_canon_wkey = true;
+        d.wide_fast_n32 = true;
+        d.gpu_topk = true;
+        d.bco_warm_resume = true;
+        d.cuda_draft_graph = true;
+        d.cuda_step_r64 = !ctx.dump;
+        d.cuda_gpu_embed = !ctx.dump && ctx.free_vram_bytes > (uint64_t(512) << 20);
+        d.cuda_bf16_tc_decode = true;
+        d.cuda_kv_cow = true;
+        d.cuda_copy_seq_batch = true;
+        d.mtp_bf16_to_q8 = !ctx.dump;
+        d.cuda_moe_hybrid_tc = true;
+        d.coalesce_warm_unread = true;
+        d.cuda_fuse_sh_gate_wide = true;
+        d.wide_fast_n64 = true;
+        d.cuda_qsa_topk_v2 = true;
+        d.cuda_qsa_shared_pfx = true;
+        d.cuda_draft_rows_graph = true;
+        d.bco_cold_prefix_split = true;
+        d.gr_norm_q8_fused = true;
+        d.cuda_gr_prefill_opt = true;
+        d.qsa_pair_q8 = true;
+        d.qsa_pair_nvfp4 = true;
+        d.q8_tma_bk64 = true;
+        d.align_cache_every = true;
+        d.default_prompt_batch = 4096;
+        d.default_solo_prompt_batch = 16384;
+        d.nvfp4_swiglu_fuse = true;
+        d.nvfp4_down_scatter = true;
+        d.nvfp4_gpu_group = true;
+        d.cuda_moe_nvfp4_fused_aux = true;
+        d.solo_leviathan_dcut = true;
+        d.solo_dcut_min_slope = 0.02;
+        d.cuda_window_full_graph = true;
+        d.cuda_shexp_side_overlap = true;
+        d.cuda_gdn_mid_chain = true;
+        d.prefill_q8_fuse = true;
+        d.prefill_bf16_act = true;
+        d.nvfp4_scatter_strip = true;
+        d.nvfp4_x2_sm120 = true;
+        d.q8_ws_tma_bk128 = true;
+        d.q8_prefill_grp = 1;
+        return d;
+    }
+
+    if (is_cuda_sm89_24g_linux_resident_tier(topo, ctx)) {
+        d.vmm_big_pool = true;
+        d.gpu_topk = true;
+        d.cuda_gr_planes_mma = true;
+        d.bco_warm_resume = true;
+        d.lazy_kv_compact = true;
+        d.cuda_canon_wkey = true;
+        d.fast_topp = true;
+        d.cuda_draft_graph = true;
+        d.wide_fast_n32 = true;
+        d.cuda_step_r64 = !ctx.dump;
+        d.cuda_gr_prefill_opt = true;
+        d.dense_tc_skip_output_note = true;
+        d.dense_q8_requant = true;
+        d.q8p_wide_tc = true;
+        d.cuda_bf16_wide_gemv = true;
+        d.cuda_kv_cow = true;
+        d.cuda_indirect_graph = true;
+        d.cuda_copy_seq_batch = true;
+        d.cuda_moe_iq3s_tc = true;
+        d.coalesce_warm_unread = true;
+        d.bco_cold_prefix_split = true;
+        if (topo.host_ram_bytes >= (uint64_t(32) << 30)) {
+            d.cuda_pinned_park = true;
+            d.cuda_pinned_park_mib = 1024;
+        }
+        return d;
+    }
+
+    if (is_cuda_sm89_24g_linux_partial_tier(topo, ctx)) {
+        d.vmm_big_pool = true;
+        d.bell_spin_backoff = true;
+        d.fast_topp = true;
+        d.lazy_kv_compact = true;
+        d.cuda_canon_wkey = true;
+        d.gpu_topk = true;
+        d.cuda_gr_planes_mma = true;
+        d.cuda_draft_graph = true;
+        d.cuda_gr_prefill_opt = true;
+        d.q8p_wide_tc = true;
+        return d;
+    }
+
+    return d;
+}
+
+/// Pre-load estimator for whether a model's GPU-resident weights will exceed available VRAM.
+/// - On Windows WDDM, early partial-cache defaults (including alloc-latched idx_pool_fp16) activate when
+///   this returns true, so avoid stacking redundant DWM headroom on top of `free_vram_bytes` + `vram_reserve_bytes`:
+///   subtract only `max(256 MiB, vram_reserve_bytes)` (matching fill_expert_cache()'s hard reserve floor) so small
+///   models that fit `all_cached` do not false-positive into partial-cache early defaults.
+/// - On Linux (non-WDDM), `partial_cache_expected == true` is the fail-safe direction (withholding resident-only
+///   early defaults on 24 GiB SM89), so keep conservative allocator/KV headroom `max(2 GiB, total/6) + reserve`.
+inline bool estimate_partial_cache_expected(const CudaHwTopo& topo, uint64_t gpu_weight_bytes,
+                                            uint64_t free_vram_bytes, uint64_t vram_reserve_bytes,
+                                            int expert_cap = -1, uint64_t total_moe_experts = 0) noexcept {
+    if (expert_cap >= 0 && total_moe_experts > 0 && static_cast<uint64_t>(expert_cap) < total_moe_experts) {
+        return true;
+    }
+    if (gpu_weight_bytes == 0 || topo.total_vram_bytes == 0) return false;
+    const uint64_t avail =
+        (free_vram_bytes > 0 && free_vram_bytes < topo.total_vram_bytes) ? free_vram_bytes : topo.total_vram_bytes;
+    const uint64_t max_u64 = ~uint64_t(0);
+    uint64_t total_reserve = 0;
+    if (topo.is_windows && topo.is_wddm) {
+        const uint64_t min_reserve = uint64_t(256) << 20;  // 256 MiB hard floor of fill_expert_cache()
+        total_reserve = vram_reserve_bytes > min_reserve ? vram_reserve_bytes : min_reserve;
+    } else {
+        const uint64_t min_h = uint64_t(2) << 30;          // 2.0 GiB
+        const uint64_t frac_h = topo.total_vram_bytes / 6u;
+        const uint64_t headroom = frac_h > min_h ? frac_h : min_h;
+        total_reserve =
+            (vram_reserve_bytes > max_u64 - headroom) ? max_u64 : (headroom + vram_reserve_bytes);
+    }
+    const uint64_t budget = (avail > total_reserve) ? (avail - total_reserve) : 0;
+    return gpu_weight_bytes > budget;
+}
+
+/// Resolve early pre-allocation tier defaults before all_cached() is finalized.
+/// `allow_early_mtp_q8` gates irreversible load-time MTP BF16->Q8_0 conversion on verified preconditions
+/// (e.g. `gpu_experts && !dump && no STRATA_GPU_EXPERTS cap && expert_count present`).
+inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool split, bool partial_cache_expected,
+                                                 bool autotune, bool allow_early_mtp_q8 = true,
+                                                 bool low_ram_opt_in = false) noexcept {
+    CudaTierDefaults d{};
+    if (!autotune) return d;
+
+    const bool is_win8g_16g_early = is_cuda_sm120_8g_wddm_16g_early(topo, split, partial_cache_expected, low_ram_opt_in);
+    if (is_win8g_16g_early || is_cuda_sm120_8g_wddm_early(topo, split, partial_cache_expected)) {
+        d.win_mirror_default = 0;
+        d.win_read_ahead_default = 0;
+        d.draft_cache_boost = 2.0f;
+        d.idx_pool_fp16 = true;
+        d.idx_pool_fp16_tc = true;
+        d.demote_reclaim = true;
+        d.vmm_big_pool = true;
+        d.ple_global_prefetch = true;  // Call sites still gate on ple_direct_.
+        d.stage_lend_decode = true;
+        d.nvfp4_fast = true;
+        d.dense_tc_skip_output_note = true;
+        d.gr_norm_q8_fused = true;
+        d.hc_fp8_gr_opt = true;        // Call site still gates on hc_fp8_active().
+        d.win_low_ram_policy = is_win8g_16g_early;
+        return d;
+    }
+
+    if (is_cuda_sm120_96g_linux_early(topo, split, partial_cache_expected)) {
+        d.vmm_big_pool = true;
+        d.mtp_bf16_to_q8 = allow_early_mtp_q8;
+        d.cuda_kv_cow = true;
+        d.gr_norm_q8_fused = true;
+        d.align_cache_every = true;
+        d.default_prompt_batch = 4096;
+        d.default_solo_prompt_batch = 16384;
+        return d;
+    }
+
+    if (is_cuda_sm89_24g_linux_early(topo, split)) {
+        d.vmm_big_pool = true;
+        if (!partial_cache_expected) {
+            d.dense_tc_skip_output_note = true;
+            d.cuda_kv_cow = true;
+        }
+        return d;
+    }
+
+    return d;
+}
+
+/// Human-readable tier profile label: "off", "sm120-8g-wddm-16g", "sm120-8g-wddm-32g", "sm120-96g-linux",
+/// "sm89-24g-linux-resident", "sm89-24g-linux-partial", or "baseline".
+inline const char* cuda_tier_profile_name(const CudaHwTopo& topo, const CudaTierContext& ctx,
+                                          bool autotune, bool low_ram_opt_in = false) noexcept {
+    if (!autotune) return "off";
+    if (is_cuda_sm120_8g_wddm_16g_tier(topo, ctx, low_ram_opt_in)) return "sm120-8g-wddm-16g";
+    if (is_cuda_sm120_8g_wddm_tier(topo, ctx)) return "sm120-8g-wddm-32g";
+    if (is_cuda_sm120_96g_linux_tier(topo, ctx)) return "sm120-96g-linux";
+    if (is_cuda_sm89_24g_linux_resident_tier(topo, ctx)) return "sm89-24g-linux-resident";
+    if (is_cuda_sm89_24g_linux_partial_tier(topo, ctx)) return "sm89-24g-linux-partial";
+    return "baseline";
+}
+
+// ---- Cross-feature static prerequisite / mutual-exclusion helpers ----
+
+/// True iff auto cuda_step_r64 (unset env, tier default ON) is excluded because any wide-row companion
+/// (STRATA_POLY_CUDA_GR_PLANES_MMA, STRATA_POLY_Q8P_WIDE_TC, STRATA_POLY_CUDA_BF16_WIDE_GEMV) was explicitly
+/// disabled via env (`0`, matching their `v[0] != '0'` parser).
+inline bool cuda_step_r64_excluded_by_companions(const char* step_env, const char* gr_env,
+                                                 const char* q8p_env, const char* bf16_env,
+                                                 bool tier_default) noexcept {
+    if (!tier_default) return false;
+    if (step_env && *step_env) return false;
+    const auto explicitly_off = [](const char* v) noexcept {
+        return v != nullptr && v[0] == '0';
+    };
+    return explicitly_off(gr_env) || explicitly_off(q8p_env) || explicitly_off(bf16_env);
+}
+
+/// True iff auto idx_pool_fp16 (unset env, tier default ON) is excluded because STRATA_POLY_IDX_POOL_FP16_TC
+/// was explicitly disabled via env (preventing a 5x slower SIMT FP16 fallback).
+inline bool cuda_idx_pool_fp16_excluded_by_tc(const char* fp16_env, const char* tc_env,
+                                              bool tier_default) noexcept {
+    if (!tier_default) return false;
+    if (fp16_env && *fp16_env) return false;
+    return tc_env != nullptr && tc_env[0] != '\0' && !(tc_env[0] == '1' && tc_env[1] == '\0');
+}
+
+/// True iff auto idx_pool_fp16 (unset env, tier default ON) is excluded because explicit
+/// STRATA_POLY_CUDA_KV_COW=1 was requested. 2-segment KV CoW with FP16 idx_pool is supported
+/// opt-in (STRATA_POLY_IDX_POOL_FP16=1 + STRATA_POLY_CUDA_KV_COW=1), but auto-promotion stays
+/// conservatively excluded until per-tier default validation completes.
+inline bool cuda_idx_pool_fp16_excluded_by_kv_cow(const char* fp16_env, const char* kv_cow_env,
+                                                  bool tier_default) noexcept {
+    if (!tier_default) return false;
+    if (fp16_env && *fp16_env) return false;
+    return kv_cow_env != nullptr && kv_cow_env[0] == '1' && kv_cow_env[1] == '\0';
+}
+
+/// Pure resolver for STRATA_POLY_IDX_POOL_FP16:
+/// - Explicit STRATA_POLY_IDX_POOL_FP16 wins (v[0] == '1' -> true, any other non-empty -> false).
+/// - When unset (auto), yields to explicit STRATA_POLY_IDX_POOL_FP16_TC=0 (avoid 5x slower SIMT fallback)
+///   and explicit STRATA_POLY_CUDA_KV_COW=1 (2-segment CoW+FP16 is supported opt-in only; auto-promotion
+///   stays conservatively excluded until per-tier default validation completes).
+inline bool resolve_cuda_idx_pool_fp16_enabled(const char* fp16_env, const char* tc_env,
+                                               const char* kv_cow_env, bool tier_default) noexcept {
+    if (fp16_env && *fp16_env) return fp16_env[0] == '1';
+    if (cuda_idx_pool_fp16_excluded_by_tc(fp16_env, tc_env, tier_default)) return false;
+    if (cuda_idx_pool_fp16_excluded_by_kv_cow(fp16_env, kv_cow_env, tier_default)) return false;
+    return tier_default;
+}
+
+/// Dynamic runtime helper for auto-promoted idx_pool_fp16 (called when STRATA_POLY_IDX_POOL_FP16 is unset).
+/// Dynamically reads STRATA_POLY_IDX_POOL_FP16_TC and STRATA_POLY_CUDA_KV_COW (never static-cached) so
+/// multi-Engine sessions and ScopedEnv tests observe live overrides without stale poisoning.
+inline bool resolve_cuda_idx_pool_fp16_auto_env(bool tier_default) noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
+    static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
+    return resolve_cuda_idx_pool_fp16_enabled(nullptr, std::getenv(kTcEnv), std::getenv(kKvCowEnv), tier_default);
+#else
+    (void) tier_default;
+    return false;
+#endif
+}
+
+/// Pure resolver for STRATA_POLY_IDX_POOL_FP16_TC:
+/// - Explicit STRATA_POLY_IDX_POOL_FP16_TC wins ("1" -> true, any other non-empty -> false).
+/// - When unset (auto), stays enabled if either `tier_default` OR an alloc-time FP16+TC latch (`latched_tc`)
+///   is true so an early=true -> final=baseline transition never drops FP16 QSA to SIMT.
+inline bool resolve_cuda_idx_pool_fp16_tc_enabled(const char* tc_env, bool tier_default,
+                                                  bool latched_tc = false) noexcept {
+    if (tc_env && *tc_env) return tc_env[0] == '1' && tc_env[1] == '\0';
+    return tier_default || latched_tc;
+}
+
+/// True iff alloc_caches() should latch auto-promoted idx_pool_fp16_tc (only when FP16 pool is latched
+/// AND STRATA_POLY_IDX_POOL_FP16_TC is unset AND the active tier auto-promoted TC, so explicit TC=1
+/// never leaks into process-global active_cuda_tier_defaults() across engines or autotune=0).
+inline bool should_latch_auto_idx_pool_fp16_tc(bool fp16_latched, const char* tc_env,
+                                               bool tier_tc_default) noexcept {
+    return fp16_latched && !(tc_env && *tc_env) && tier_tc_default;
+}
+
+/// Reconcile settled tier defaults with an early alloc_caches() FP16+TC latch so an early=true -> final=baseline
+/// transition on 8 GiB WDDM keeps `idx_pool_fp16_tc` enabled (preventing 5x slower SIMT FP16 QSA fallback).
+/// Explicit STRATA_POLY_IDX_POOL_FP16_TC=0 still wins at dispatch.
+inline void reconcile_latched_idx_pool_fp16_tc(CudaTierDefaults& settled, bool latched_fp16_tc) noexcept {
+    if (latched_fp16_tc) settled.idx_pool_fp16_tc = true;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_CUDA_GR_PLANES_MMA (matches q4_gr_planes_mma_enabled()):
+/// non-empty env wins (v[0] != '0' -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_gr_planes_mma_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] != '0';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_WIDE_FAST_N32 (matches wide_mmvq::fast_wide_enabled()):
+/// non-empty env wins (v[0] == '1' -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_wide_fast_n32_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] == '1';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_CUDA_DRAFT_GRAPH (matches Qwen4::cuda_draft_graph_enabled()):
+/// non-empty env wins (exact "1" -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_draft_graph_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) return raw_env[0] == '1' && raw_env[1] == '\0';
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_GPU_TOPK (matches gpu_topk_enabled()):
+/// non-empty env wins (first char in {'1','t','T','y','Y'} -> true, else false); unset/empty falls back to `tier_default`.
+constexpr bool resolve_cuda_gpu_topk_enabled(const char* raw_env, bool tier_default) noexcept {
+    if (raw_env && *raw_env) {
+        const char c = raw_env[0];
+        return c == '1' || c == 't' || c == 'T' || c == 'y' || c == 'Y';
+    }
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_QSA_TOPK_V2:
+/// - Explicit non-empty env wins ("1"/"true"/"yes"/"on", ASCII case-insensitive -> true, else false).
+/// - When unset/empty, falls back to `tier_default`.
+inline bool resolve_cuda_qsa_topk_v2_enabled(const char* raw_env, bool tier_default) noexcept {
+    const int env = parse_optional_bool_str(raw_env);
+    if (env >= 0) return env != 0;
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_QSA_SHARED_PFX:
+/// - Explicit non-empty env wins ("1"/"true"/"yes"/"on", ASCII case-insensitive -> true, else false).
+/// - When unset/empty, falls back to `tier_default`.
+inline bool resolve_cuda_qsa_shared_pfx_enabled(const char* raw_env, bool tier_default) noexcept {
+    const int env = parse_optional_bool_str(raw_env);
+    if (env >= 0) return env != 0;
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_BCO_COLD_PREFIX_SPLIT:
+/// Trims ASCII whitespace (matching parse_bco_cold_prefix_split_env); explicit ASCII case-insensitive
+/// "1"/"true"/"yes"/"on" -> true, "0"/"false"/"no"/"off" -> false; unset, empty/whitespace-only,
+/// or unrecognized tokens fall back to `defaults.bco_cold_prefix_split`.
+inline bool cuda_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
+                                                       const CudaTierDefaults& defaults) noexcept {
+    if (!env_raw) return defaults.bco_cold_prefix_split;
+    auto is_ws = [](unsigned char ch) noexcept {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+    };
+    const char* p = env_raw;
+    while (*p && is_ws(static_cast<unsigned char>(*p))) ++p;
+    const char* end = p + std::strlen(p);
+    while (end > p && is_ws(static_cast<unsigned char>(end[-1]))) --end;
+    const size_t n = static_cast<size_t>(end - p);
+    if (n == 0 || n > 5) return defaults.bco_cold_prefix_split;
+    char buf[6] = {};
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ch = static_cast<unsigned char>(p[i]);
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<unsigned char>(ch - 'A' + 'a');
+        buf[i] = static_cast<char>(ch);
+    }
+    if (std::strcmp(buf, "1") == 0 || std::strcmp(buf, "true") == 0 || std::strcmp(buf, "yes") == 0 ||
+        std::strcmp(buf, "on") == 0) {
+        return true;
+    }
+    if (std::strcmp(buf, "0") == 0 || std::strcmp(buf, "false") == 0 || std::strcmp(buf, "no") == 0 ||
+        std::strcmp(buf, "off") == 0) {
+        return false;
+    }
+    return defaults.bco_cold_prefix_split;
+}
+
+/// True iff auto cuda_draft_rows_graph (unset env, tier default ON) is excluded because
+/// STRATA_POLY_CUDA_INDIRECT_GRAPH was explicitly disabled via env (anything other than exact "1").
+inline bool cuda_draft_rows_graph_excluded_by_indirect(const char* draft_rows_env,
+                                                       const char* indirect_env,
+                                                       bool tier_default) noexcept {
+    if (!tier_default) return false;
+    if (draft_rows_env && *draft_rows_env) return false;
+    return indirect_env != nullptr && indirect_env[0] != '\0' &&
+           !(indirect_env[0] == '1' && indirect_env[1] == '\0');
+}
+
+/// Pure resolver for the default (non-explicit-MIB) PinnedParkPool host arena cap in MiB:
+/// - `default_budget_mib <= 0` always returns 0 (zero-conversation-cache runs allocate 0 B).
+/// - Legacy default is `min(default_budget_mib, 4096)`.
+/// - When `park_env` is unset/empty (activated via tier autotune) and `tier_mib > 0`, caps to `min(cap, tier_mib)`.
+/// - When `park_env` is explicitly set (e.g. STRATA_POLY_CUDA_PINNED_PARK=1), preserves the legacy cap unchanged.
+inline int64_t resolve_cuda_pinned_park_default_mib(int64_t default_budget_mib, const char* park_env,
+                                                    int tier_mib) noexcept {
+    if (default_budget_mib <= 0) return 0;
+    int64_t cap = default_budget_mib < 4096 ? default_budget_mib : 4096;
+    if ((!park_env || !*park_env) && tier_mib > 0 && tier_mib < cap) {
+        cap = tier_mib;
+    }
+    return cap;
+}
+
+/// Runtime env wrappers for static exclusion telemetry (name table avoids duplicate settings-register reads).
+inline bool cuda_draft_rows_graph_excluded_by_indirect_env(const CudaTierDefaults& d) noexcept {
+    static constexpr const char* kDraftRows = "STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH";
+    static constexpr const char* kIndirect = "STRATA_POLY_CUDA_INDIRECT_GRAPH";
+    return cuda_draft_rows_graph_excluded_by_indirect(std::getenv(kDraftRows), std::getenv(kIndirect),
+                                                      d.cuda_draft_rows_graph);
+}
+inline bool cuda_step_r64_excluded_by_companions_env(const CudaTierDefaults& d) noexcept {
+    static constexpr const char* kStep = "STRATA_POLY_CUDA_STEP_R64";
+    static constexpr const char* kGr = "STRATA_POLY_CUDA_GR_PLANES_MMA";
+    static constexpr const char* kQ8p = "STRATA_POLY_Q8P_WIDE_TC";
+    static constexpr const char* kBf16 = "STRATA_POLY_CUDA_BF16_WIDE_GEMV";
+    return cuda_step_r64_excluded_by_companions(std::getenv(kStep), std::getenv(kGr), std::getenv(kQ8p),
+                                                std::getenv(kBf16), d.cuda_step_r64);
+}
+
+inline bool cuda_idx_pool_fp16_excluded_by_tc_env(const CudaTierDefaults& d) noexcept {
+    static constexpr const char* kFp16 = "STRATA_POLY_IDX_POOL_FP16";
+    static constexpr const char* kTc = "STRATA_POLY_IDX_POOL_FP16_TC";
+    return cuda_idx_pool_fp16_excluded_by_tc(std::getenv(kFp16), std::getenv(kTc), d.idx_pool_fp16);
+}
+
+inline bool cuda_idx_pool_fp16_excluded_by_kv_cow_env(const CudaTierDefaults& d) noexcept {
+    static constexpr const char* kFp16 = "STRATA_POLY_IDX_POOL_FP16";
+    static constexpr const char* kKvCow = "STRATA_POLY_CUDA_KV_COW";
+    return cuda_idx_pool_fp16_excluded_by_kv_cow(std::getenv(kFp16), std::getenv(kKvCow), d.idx_pool_fp16);
+}
+
+/// Format comma-separated list of newly auto-promoted precision-affecting CUDA switches active in `d`
+/// (excluding pre-Phase-4 baseline `nvfp4_fast`, any switch excluded by cross-feature guards, and any
+/// switch explicitly rolled back via environment). Returns "" when none are active.
+/// Uses a static name table + injectable `env_lookup` so tests are deterministic and settings-register stays 0-diff.
+template <class EnvLookup>
+inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d, EnvLookup&& env_lookup) {
+    static constexpr const char* kFp16Env = "STRATA_POLY_IDX_POOL_FP16";
+    static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
+    static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";
+    static constexpr const char* kDenseQ8RequantEnv = "STRATA_POLY_DENSE_Q8_REQUANT";
+    static constexpr const char* kQ8TcEnv = "STRATA_POLY_Q8_TC";
+    static constexpr const char* kDenseTcEnv = "STRATA_POLY_DENSE_TC";
+    static constexpr const char* kQ8PrefillGrpEnv = "STRATA_POLY_Q8_PREFILL_GRP";
+    static constexpr const char* kQ8TmaBk64Env = "STRATA_POLY_Q8_TMA_BK64";
+    static constexpr const char* kPrefillFuseQ8pEnv = "STRATA_POLY_CUDA_PREFILL_FUSE_Q8P";
+    static constexpr const char* kPrefillBf16ActEnv = "STRATA_POLY_CUDA_PREFILL_BF16_ACT";
+
+    enum class EnvParserKind : uint8_t {
+        kNonZeroFirst,  // v[0] != '0'
+        kExactOne,      // std::strcmp(v, "1") == 0
+        kOptBool,       // parse_optional_bool_str(v) == 1 ("1"/"true"/"on"/"yes", ASCII CI)
+        kOnTrueOne,     // "1"/"true"/"on" (ASCII CI), matching moe_iq3s_tc::parse_env_on
+        kTrimmedMtp,    // trims ASCII whitespace, then "1"/"true"/"on"/"yes" (ASCII CI)
+    };
+    struct PrecisionSpec {
+        const char* label;
+        const char* env;
+        bool CudaTierDefaults::*field;
+        EnvParserKind parser;
+    };
+    static constexpr PrecisionSpec kSpecs[] = {
+        {"qsa_pair_nvfp4", "STRATA_POLY_QSA_PAIR_NVFP4", &CudaTierDefaults::qsa_pair_nvfp4,
+         EnvParserKind::kNonZeroFirst},
+        {"qsa_pair_q8", "STRATA_POLY_QSA_PAIR_Q8", &CudaTierDefaults::qsa_pair_q8,
+         EnvParserKind::kNonZeroFirst},
+        {"nvfp4_swiglu_fuse", "STRATA_POLY_NVFP4_SWIGLU_FUSE", &CudaTierDefaults::nvfp4_swiglu_fuse,
+         EnvParserKind::kOptBool},
+        {"nvfp4_down_scatter", "STRATA_POLY_NVFP4_DOWN_SCATTER", &CudaTierDefaults::nvfp4_down_scatter,
+         EnvParserKind::kOptBool},
+        {"nvfp4_gpu_group", "STRATA_POLY_NVFP4_GPU_GROUP", &CudaTierDefaults::nvfp4_gpu_group,
+         EnvParserKind::kOptBool},
+        {"q8_tma_bk64", "STRATA_POLY_Q8_TMA_BK64", &CudaTierDefaults::q8_tma_bk64,
+         EnvParserKind::kOptBool},
+        {"cuda_gr_planes_mma", "STRATA_POLY_CUDA_GR_PLANES_MMA", &CudaTierDefaults::cuda_gr_planes_mma,
+         EnvParserKind::kNonZeroFirst},
+        {"q8p_wide_tc", "STRATA_POLY_Q8P_WIDE_TC", &CudaTierDefaults::q8p_wide_tc,
+         EnvParserKind::kNonZeroFirst},
+        {"cuda_bf16_tc_decode", "STRATA_POLY_CUDA_BF16_TC_DECODE", &CudaTierDefaults::cuda_bf16_tc_decode,
+         EnvParserKind::kExactOne},
+        {"dense_q8_requant", "STRATA_POLY_DENSE_Q8_REQUANT", &CudaTierDefaults::dense_q8_requant,
+         EnvParserKind::kExactOne},
+        {"gr_norm_q8_fused", "STRATA_POLY_GR_NORM_Q8_FUSED", &CudaTierDefaults::gr_norm_q8_fused,
+         EnvParserKind::kOptBool},
+        {"gr_q8_down_inject_pair", "STRATA_POLY_GR_Q8_DOWN_INJECT_PAIR", &CudaTierDefaults::gr_q8_down_inject_pair,
+         EnvParserKind::kOptBool},
+        {"cuda_moe_iq3s_tc", "STRATA_POLY_CUDA_MOE_IQ3S_TC", &CudaTierDefaults::cuda_moe_iq3s_tc,
+         EnvParserKind::kOnTrueOne},
+        {"cuda_moe_kquant_tc", "STRATA_POLY_CUDA_MOE_KQUANT_TC", &CudaTierDefaults::cuda_moe_kquant_tc,
+         EnvParserKind::kOnTrueOne},
+        {"hc_fp8_gr_opt", "STRATA_POLY_HC_FP8_GR_OPT", &CudaTierDefaults::hc_fp8_gr_opt,
+         EnvParserKind::kOptBool},
+        {"hc_fp8_up_tc", "STRATA_POLY_HC_FP8_UP_TC", &CudaTierDefaults::hc_fp8_up_tc,
+         EnvParserKind::kOptBool},
+        {"mtp_bf16_to_q8", "STRATA_POLY_MTP_BF16_TO_Q8", &CudaTierDefaults::mtp_bf16_to_q8,
+         EnvParserKind::kTrimmedMtp},
+        {"cuda_moe_hybrid_tc", "STRATA_POLY_CUDA_MOE_HYBRID_TC", &CudaTierDefaults::cuda_moe_hybrid_tc,
+         EnvParserKind::kExactOne},
+        {"cuda_fuse_sh_gate_wide", "STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE", &CudaTierDefaults::cuda_fuse_sh_gate_wide,
+         EnvParserKind::kNonZeroFirst},
+        {"wide_fast_n64", "STRATA_POLY_WIDE_FAST_N64", &CudaTierDefaults::wide_fast_n64,
+         EnvParserKind::kNonZeroFirst},
+    };
+
+    auto on_true_one = [](const char* raw) noexcept -> bool {
+        auto eq_ci = [&](const char* lit) noexcept {
+            for (size_t i = 0;; ++i) {
+                unsigned char a = static_cast<unsigned char>(raw[i]);
+                unsigned char b = static_cast<unsigned char>(lit[i]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                if (a != b) return false;
+                if (b == 0) return true;
+            }
+        };
+        return eq_ci("1") || eq_ci("true") || eq_ci("on");
+    };
+
+    auto trimmed_mtp_true = [](const char* raw) noexcept -> bool {
+        while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') ++raw;
+        size_t len = std::strlen(raw);
+        while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' || raw[len - 1] == '\r' || raw[len - 1] == '\n')) {
+            --len;
+        }
+        if (len == 0 || len > 4) return false;
+        char buf[5] = {};
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char c = static_cast<unsigned char>(raw[i]);
+            if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+            buf[i] = static_cast<char>(c);
+        }
+        return std::strcmp(buf, "1") == 0 || std::strcmp(buf, "true") == 0 || std::strcmp(buf, "on") == 0 ||
+               std::strcmp(buf, "yes") == 0;
+    };
+
+    std::string out;
+    auto append = [&](const char* label) {
+        if (!out.empty()) out.push_back(',');
+        out += label;
+    };
+
+    const char* fp16_env = env_lookup(kFp16Env);
+    const char* tc_env = env_lookup(kTcEnv);
+    const char* kv_cow_env = env_lookup(kKvCowEnv);
+    const bool fp16_active =
+        d.idx_pool_fp16 && resolve_cuda_idx_pool_fp16_enabled(fp16_env, tc_env, kv_cow_env, d.idx_pool_fp16);
+    if (fp16_active) {
+        append("idx_pool_fp16");
+        if (d.idx_pool_fp16_tc && resolve_cuda_idx_pool_fp16_tc_enabled(tc_env, d.idx_pool_fp16_tc)) {
+            append("idx_pool_fp16_tc");
+        }
+    }
+
+    for (const PrecisionSpec& spec : kSpecs) {
+        if (!(d.*(spec.field))) continue;
+        const char* v = env_lookup(spec.env);
+        if (v && *v) {
+            bool env_on = false;
+            switch (spec.parser) {
+                case EnvParserKind::kNonZeroFirst:
+                    env_on = (v[0] != '0');
+                    break;
+                case EnvParserKind::kExactOne:
+                    env_on = (v[0] == '1' && v[1] == '\0');
+                    break;
+                case EnvParserKind::kOptBool:
+                    env_on = (parse_optional_bool_str(v) == 1);
+                    break;
+                case EnvParserKind::kOnTrueOne:
+                    env_on = on_true_one(v);
+                    break;
+                case EnvParserKind::kTrimmedMtp:
+                    env_on = trimmed_mtp_true(v);
+                    break;
+            }
+            if (!env_on) continue;
+        }
+        append(spec.label);
+    }
+    if (d.prefill_bf16_act) {
+        const char* fuse_v = env_lookup(kPrefillFuseQ8pEnv);
+        const bool fuse_ok = (fuse_v && *fuse_v) ? (parse_optional_bool_str(fuse_v) == 1) : d.prefill_q8_fuse;
+        const char* bf16_v = env_lookup(kPrefillBf16ActEnv);
+        const bool bf16_ok = !(bf16_v && *bf16_v) || (parse_optional_bool_str(bf16_v) == 1);
+        if (fuse_ok && bf16_ok) append("prefill_bf16_act");
+    }
+    if (d.q8_prefill_grp == 1 || d.q8_prefill_grp == 128 || d.q8_prefill_grp == 256) {
+        const char* dq_env = env_lookup(kDenseQ8RequantEnv);
+        const char* q8_tc_env = env_lookup(kQ8TcEnv);
+        const char* dense_tc_env = env_lookup(kDenseTcEnv);
+        const char* tma_env = env_lookup(kQ8TmaBk64Env);
+        const bool tc_ok = !(q8_tc_env && q8_tc_env[0] == '0') && !(dense_tc_env && dense_tc_env[0] == '0');
+        const bool dq_active =
+            d.dense_q8_requant && (!(dq_env && *dq_env) || (dq_env[0] == '1' && dq_env[1] == '\0')) && tc_ok;
+        const bool ws_active =
+            d.q8_ws_tma_bk128 && d.q8_tma_bk64 &&
+            (!(tma_env && *tma_env) || (parse_optional_bool_str(tma_env) == 1)) && tc_ok;
+        if (dq_active || ws_active) {
+            const char* v = env_lookup(kQ8PrefillGrpEnv);
+            int eff = d.q8_prefill_grp;
+            if (v && *v) {
+                auto eq_ci = [&](const char* lit) noexcept {
+                    for (size_t i = 0;; ++i) {
+                        unsigned char a = static_cast<unsigned char>(v[i]);
+                        unsigned char b = static_cast<unsigned char>(lit[i]);
+                        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                        if (a != b) return false;
+                        if (b == 0) return true;
+                    }
+                };
+                if (eq_ci("1") || eq_ci("row") || eq_ci("per_row") || eq_ci("per-row")) eff = 1;
+                else if (std::strcmp(v, "128") == 0) eff = 128;
+                else if (std::strcmp(v, "256") == 0) eff = 256;
+                else eff = 32;
+            }
+            if (ws_active && eff == 1) append("q8_prefill_grp=row");
+            else if ((ws_active || dq_active) && eff == 128) append("q8_prefill_grp=128");
+            else if ((ws_active || dq_active) && eff == 256) append("q8_prefill_grp=256");
+        }
+    }
+    return out;
+}
+
+inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d) {
+    return format_cuda_tier_precision_switches(d, [](const char* name) noexcept { return std::getenv(name); });
+}
+
+/// Count how many fields in `d` differ from the pre-Phase-4 baseline `CudaTierDefaults{}`.
+inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
+    const CudaTierDefaults base{};
+    int n = 0;
+    if (d.win_mirror_default != base.win_mirror_default) ++n;
+    if (d.win_read_ahead_default != base.win_read_ahead_default) ++n;
+    if (d.draft_cache_boost != base.draft_cache_boost) ++n;
+    if (d.bell_spin_backoff != base.bell_spin_backoff) ++n;
+    if (d.idx_pool_fp16 != base.idx_pool_fp16) ++n;
+    if (d.idx_pool_fp16_tc != base.idx_pool_fp16_tc) ++n;
+    if (d.demote_reclaim != base.demote_reclaim) ++n;
+    if (d.vmm_big_pool != base.vmm_big_pool) ++n;
+    if (d.stage_rest_coalesce != base.stage_rest_coalesce) ++n;
+    if (d.nvfp4_swiglu_fuse != base.nvfp4_swiglu_fuse) ++n;
+    if (d.ple_global_prefetch != base.ple_global_prefetch) ++n;
+    if (d.qsa_pair_nvfp4 != base.qsa_pair_nvfp4) ++n;
+    if (d.qsa_pair_q8 != base.qsa_pair_q8) ++n;
+    if (d.stage_lend_decode != base.stage_lend_decode) ++n;
+    if (d.q8_tma_bk64 != base.q8_tma_bk64) ++n;
+    if (d.nvfp4_fast != base.nvfp4_fast) ++n;
+    if (d.fast_topp != base.fast_topp) ++n;
+    if (d.pinned_row_ring_mib != base.pinned_row_ring_mib) ++n;
+    if (d.cuda_gr_planes_mma != base.cuda_gr_planes_mma) ++n;
+    if (d.q8p_wide_tc != base.q8p_wide_tc) ++n;
+    if (d.cuda_bf16_wide_gemv != base.cuda_bf16_wide_gemv) ++n;
+    if (d.cuda_moe_tiled != base.cuda_moe_tiled) ++n;
+    if (d.cuda_indirect_graph != base.cuda_indirect_graph) ++n;
+    if (d.lazy_kv_compact != base.lazy_kv_compact) ++n;
+    if (d.cuda_canon_wkey != base.cuda_canon_wkey) ++n;
+    if (d.wide_fast_n32 != base.wide_fast_n32) ++n;
+    if (d.gpu_topk != base.gpu_topk) ++n;
+    if (d.bco_warm_resume != base.bco_warm_resume) ++n;
+    if (d.cuda_draft_graph != base.cuda_draft_graph) ++n;
+    if (d.cuda_step_r64 != base.cuda_step_r64) ++n;
+    if (d.cuda_gpu_embed != base.cuda_gpu_embed) ++n;
+    if (d.cuda_bf16_tc_decode != base.cuda_bf16_tc_decode) ++n;
+    if (d.cuda_moe_agg != base.cuda_moe_agg) ++n;
+    if (d.cuda_agg_embed_bcast != base.cuda_agg_embed_bcast) ++n;
+    if (d.cuda_agg_async_return != base.cuda_agg_async_return) ++n;
+    if (d.cuda_agg_defer_save != base.cuda_agg_defer_save) ++n;
+    if (d.nvfp4_down_scatter != base.nvfp4_down_scatter) ++n;
+    if (d.bulk_pin_mirror != base.bulk_pin_mirror) ++n;
+    if (d.bell_prearm != base.bell_prearm) ++n;
+    if (d.draft_graph != base.draft_graph) ++n;
+    if (d.dense_q8_requant != base.dense_q8_requant) ++n;
+    if (d.cuda_gr_prefill_opt != base.cuda_gr_prefill_opt) ++n;
+    if (d.cpu_nvfp4_avx512 != base.cpu_nvfp4_avx512) ++n;
+    if (d.host_ram_guard_opt != base.host_ram_guard_opt) ++n;
+    if (d.dense_tc_skip_output_note != base.dense_tc_skip_output_note) ++n;
+    if (d.gr_q8_down_inject_pair != base.gr_q8_down_inject_pair) ++n;
+    if (d.gr_norm_q8_fused != base.gr_norm_q8_fused) ++n;
+    if (d.hc_fp8_gr_opt != base.hc_fp8_gr_opt) ++n;
+    if (d.hc_fp8_up_tc != base.hc_fp8_up_tc) ++n;
+    if (d.cuda_kv_cow != base.cuda_kv_cow) ++n;
+    if (d.cuda_copy_seq_batch != base.cuda_copy_seq_batch) ++n;
+    if (d.mtp_bf16_to_q8 != base.mtp_bf16_to_q8) ++n;
+    if (d.cuda_moe_hybrid_tc != base.cuda_moe_hybrid_tc) ++n;
+    if (d.coalesce_warm_unread != base.coalesce_warm_unread) ++n;
+    if (d.cuda_fuse_sh_gate_wide != base.cuda_fuse_sh_gate_wide) ++n;
+    if (d.wide_fast_n64 != base.wide_fast_n64) ++n;
+    if (d.cuda_moe_iq3s_tc != base.cuda_moe_iq3s_tc) ++n;
+    if (d.cuda_qsa_topk_v2 != base.cuda_qsa_topk_v2) ++n;
+    if (d.cuda_qsa_shared_pfx != base.cuda_qsa_shared_pfx) ++n;
+    if (d.cuda_draft_rows_graph != base.cuda_draft_rows_graph) ++n;
+    if (d.bco_cold_prefix_split != base.bco_cold_prefix_split) ++n;
+    if (d.cpu_iq3_fast_vbmi != base.cpu_iq3_fast_vbmi) ++n;
+    if (d.cuda_agg_async_stage != base.cuda_agg_async_stage) ++n;
+    if (d.qsa_gather_epoch_reuse != base.qsa_gather_epoch_reuse) ++n;
+    if (d.cuda_pinned_park != base.cuda_pinned_park) ++n;
+    if (d.win_low_ram_policy != base.win_low_ram_policy) ++n;
+    if (d.align_cache_every != base.align_cache_every) ++n;
+    if (d.nvfp4_gpu_group != base.nvfp4_gpu_group) ++n;
+    if (d.cuda_moe_kquant_tc != base.cuda_moe_kquant_tc) ++n;
+    if (d.win_read_cached_normal != base.win_read_cached_normal) ++n;
+    if (d.cuda_agg_async_overlap != base.cuda_agg_async_overlap) ++n;
+    if (d.cuda_vmm_inplace_resize != base.cuda_vmm_inplace_resize) ++n;
+    if (d.cuda_moe_nvfp4_fused_aux != base.cuda_moe_nvfp4_fused_aux) ++n;
+    if (d.solo_leviathan_dcut != base.solo_leviathan_dcut) ++n;
+    if (d.cuda_agg_bco != base.cuda_agg_bco) ++n;
+    if (d.bco_multi_wave != base.bco_multi_wave) ++n;
+    if (d.bulk_pin_hot_rank != base.bulk_pin_hot_rank) ++n;
+    if (d.direct_bulk_swap != base.direct_bulk_swap) ++n;
+    if (d.cuda_window_full_graph != base.cuda_window_full_graph) ++n;
+    if (d.cuda_shexp_side_overlap != base.cuda_shexp_side_overlap) ++n;
+    if (d.cuda_gdn_mid_chain != base.cuda_gdn_mid_chain) ++n;
+    if (d.prefill_q8_fuse != base.prefill_q8_fuse) ++n;
+    if (d.prefill_bf16_act != base.prefill_bf16_act) ++n;
+    if (d.nvfp4_scatter_strip != base.nvfp4_scatter_strip) ++n;
+    if (d.nvfp4_x2_sm120 != base.nvfp4_x2_sm120) ++n;
+    if (d.q8_ws_tma_bk128 != base.q8_ws_tma_bk128) ++n;
+    if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
+    if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
+    if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
+    if (d.ple_win_stride != base.ple_win_stride) ++n;
+    if (d.partial_writing_chunk != base.partial_writing_chunk) ++n;
+    if (d.cuda_pinned_park_mib != base.cuda_pinned_park_mib) ++n;
+    if (d.win_pvm_stage != base.win_pvm_stage) ++n;
+    if (d.default_prompt_batch != base.default_prompt_batch) ++n;
+    if (d.default_solo_prompt_batch != base.default_solo_prompt_batch) ++n;
+    if (d.q8_prefill_grp != base.q8_prefill_grp) ++n;
+    if (d.mtp_draft_tier0_rows != base.mtp_draft_tier0_rows) ++n;
+    if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
+    return n;
+}
+
+// ---- Header-inline lock-free active runtime defaults snapshot ----
+// Kept header-inline so standalone .cu / .cpp unit tests including headers like bell_obs.hpp or
+// vmm_big_pool.hpp never require linking cuda_hw_topo.cpp.
+
+namespace detail {
+
+inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
+    uint64_t f = 0;
+    if (d.bell_spin_backoff) f |= (uint64_t(1) << 0);
+    if (d.idx_pool_fp16) f |= (uint64_t(1) << 1);
+    if (d.idx_pool_fp16_tc) f |= (uint64_t(1) << 2);
+    if (d.demote_reclaim) f |= (uint64_t(1) << 3);
+    if (d.vmm_big_pool) f |= (uint64_t(1) << 4);
+    if (d.stage_rest_coalesce) f |= (uint64_t(1) << 5);
+    if (d.nvfp4_swiglu_fuse) f |= (uint64_t(1) << 6);
+    if (d.ple_global_prefetch) f |= (uint64_t(1) << 7);
+    if (d.qsa_pair_nvfp4) f |= (uint64_t(1) << 8);
+    if (d.stage_lend_decode) f |= (uint64_t(1) << 9);
+    if (d.q8_tma_bk64) f |= (uint64_t(1) << 10);
+    if (d.nvfp4_fast) f |= (uint64_t(1) << 11);
+    if (d.fast_topp) f |= (uint64_t(1) << 12);
+    if (d.cuda_gr_planes_mma) f |= (uint64_t(1) << 14);
+    if (d.q8p_wide_tc) f |= (uint64_t(1) << 15);
+    if (d.cuda_bf16_wide_gemv) f |= (uint64_t(1) << 16);
+    if (d.cuda_moe_tiled) f |= (uint64_t(1) << 17);
+    if (d.cuda_indirect_graph) f |= (uint64_t(1) << 18);
+    if (d.lazy_kv_compact) f |= (uint64_t(1) << 19);
+    if (d.cuda_canon_wkey) f |= (uint64_t(1) << 20);
+    if (d.wide_fast_n32) f |= (uint64_t(1) << 21);
+    if (d.gpu_topk) f |= (uint64_t(1) << 22);
+    if (d.bco_warm_resume) f |= (uint64_t(1) << 23);
+    if (d.cuda_draft_graph) f |= (uint64_t(1) << 24);
+    if (d.cuda_step_r64) f |= (uint64_t(1) << 25);
+    if (d.cuda_gpu_embed) f |= (uint64_t(1) << 26);
+    if (d.cuda_bf16_tc_decode) f |= (uint64_t(1) << 27);
+    if (d.cuda_moe_agg) f |= (uint64_t(1) << 28);
+    if (d.cuda_agg_embed_bcast) f |= (uint64_t(1) << 29);
+    if (d.cuda_agg_async_return) f |= (uint64_t(1) << 30);
+    if (d.cuda_agg_defer_save) f |= (uint64_t(1) << 31);
+    if (d.nvfp4_down_scatter) f |= (uint64_t(1) << 32);
+    if (d.bulk_pin_mirror) f |= (uint64_t(1) << 33);
+    if (d.bell_prearm) f |= (uint64_t(1) << 34);
+    if (d.draft_graph) f |= (uint64_t(1) << 35);
+    if (d.dense_q8_requant) f |= (uint64_t(1) << 36);
+    if (d.cuda_gr_prefill_opt) f |= (uint64_t(1) << 37);
+    if (d.cpu_nvfp4_avx512) f |= (uint64_t(1) << 38);
+    if (d.host_ram_guard_opt) f |= (uint64_t(1) << 39);
+    if (d.dense_tc_skip_output_note) f |= (uint64_t(1) << 40);
+    if (d.gr_q8_down_inject_pair) f |= (uint64_t(1) << 41);
+    if (d.gr_norm_q8_fused) f |= (uint64_t(1) << 42);
+    if (d.hc_fp8_gr_opt) f |= (uint64_t(1) << 43);
+    if (d.hc_fp8_up_tc) f |= (uint64_t(1) << 44);
+    if (d.cuda_kv_cow) f |= (uint64_t(1) << 45);
+    if (d.cuda_copy_seq_batch) f |= (uint64_t(1) << 46);
+    if (d.mtp_bf16_to_q8) f |= (uint64_t(1) << 47);
+    if (d.cuda_moe_hybrid_tc) f |= (uint64_t(1) << 48);
+    if (d.coalesce_warm_unread) f |= (uint64_t(1) << 49);
+    if (d.cuda_fuse_sh_gate_wide) f |= (uint64_t(1) << 50);
+    if (d.wide_fast_n64) f |= (uint64_t(1) << 51);
+    if (d.qsa_pair_q8) f |= (uint64_t(1) << 52);
+    if (d.cuda_moe_iq3s_tc) f |= (uint64_t(1) << 53);
+    if (d.cuda_qsa_topk_v2) f |= (uint64_t(1) << 54);
+    if (d.cuda_qsa_shared_pfx) f |= (uint64_t(1) << 55);
+    if (d.cuda_draft_rows_graph) f |= (uint64_t(1) << 56);
+    if (d.bco_cold_prefix_split) f |= (uint64_t(1) << 57);
+    if (d.cpu_iq3_fast_vbmi) f |= (uint64_t(1) << 58);
+    if (d.cuda_agg_async_stage) f |= (uint64_t(1) << 59);
+    if (d.qsa_gather_epoch_reuse) f |= (uint64_t(1) << 60);
+    if (d.cuda_pinned_park) f |= (uint64_t(1) << 61);
+    if (d.win_low_ram_policy) f |= (uint64_t(1) << 62);
+    if (d.align_cache_every) f |= (uint64_t(1) << 63);
+    return f;
+}
+
+inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
+    uint64_t f = 0;
+    if (d.nvfp4_gpu_group) f |= (uint64_t(1) << 0);
+    if (d.cuda_moe_kquant_tc) f |= (uint64_t(1) << 1);
+    if (d.win_read_cached_normal) f |= (uint64_t(1) << 2);
+    if (d.cuda_agg_async_overlap) f |= (uint64_t(1) << 3);
+    if (d.cuda_vmm_inplace_resize) f |= (uint64_t(1) << 4);
+    if (d.cuda_moe_nvfp4_fused_aux) f |= (uint64_t(1) << 5);
+    if (d.solo_leviathan_dcut) f |= (uint64_t(1) << 6);
+    if (d.cuda_agg_bco) f |= (uint64_t(1) << 7);
+    if (d.bco_multi_wave) f |= (uint64_t(1) << 8);
+    if (d.bulk_pin_hot_rank) f |= (uint64_t(1) << 9);
+    if (d.direct_bulk_swap) f |= (uint64_t(1) << 10);
+    if (d.cuda_window_full_graph) f |= (uint64_t(1) << 11);
+    if (d.cuda_shexp_side_overlap) f |= (uint64_t(1) << 12);
+    if (d.cuda_gdn_mid_chain) f |= (uint64_t(1) << 13);
+    if (d.prefill_q8_fuse) f |= (uint64_t(1) << 14);
+    if (d.prefill_bf16_act) f |= (uint64_t(1) << 15);
+    if (d.nvfp4_scatter_strip) f |= (uint64_t(1) << 16);
+    if (d.nvfp4_x2_sm120) f |= (uint64_t(1) << 17);
+    if (d.q8_ws_tma_bk128) f |= (uint64_t(1) << 18);
+    return f;
+}
+
+inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
+    d.bell_spin_backoff = (f & (uint64_t(1) << 0)) != 0;
+    d.idx_pool_fp16 = (f & (uint64_t(1) << 1)) != 0;
+    d.idx_pool_fp16_tc = (f & (uint64_t(1) << 2)) != 0;
+    d.demote_reclaim = (f & (uint64_t(1) << 3)) != 0;
+    d.vmm_big_pool = (f & (uint64_t(1) << 4)) != 0;
+    d.stage_rest_coalesce = (f & (uint64_t(1) << 5)) != 0;
+    d.nvfp4_swiglu_fuse = (f & (uint64_t(1) << 6)) != 0;
+    d.ple_global_prefetch = (f & (uint64_t(1) << 7)) != 0;
+    d.qsa_pair_nvfp4 = (f & (uint64_t(1) << 8)) != 0;
+    d.stage_lend_decode = (f & (uint64_t(1) << 9)) != 0;
+    d.q8_tma_bk64 = (f & (uint64_t(1) << 10)) != 0;
+    d.nvfp4_fast = (f & (uint64_t(1) << 11)) != 0;
+    d.fast_topp = (f & (uint64_t(1) << 12)) != 0;
+    d.cuda_gr_planes_mma = (f & (uint64_t(1) << 14)) != 0;
+    d.q8p_wide_tc = (f & (uint64_t(1) << 15)) != 0;
+    d.cuda_bf16_wide_gemv = (f & (uint64_t(1) << 16)) != 0;
+    d.cuda_moe_tiled = (f & (uint64_t(1) << 17)) != 0;
+    d.cuda_indirect_graph = (f & (uint64_t(1) << 18)) != 0;
+    d.lazy_kv_compact = (f & (uint64_t(1) << 19)) != 0;
+    d.cuda_canon_wkey = (f & (uint64_t(1) << 20)) != 0;
+    d.wide_fast_n32 = (f & (uint64_t(1) << 21)) != 0;
+    d.gpu_topk = (f & (uint64_t(1) << 22)) != 0;
+    d.bco_warm_resume = (f & (uint64_t(1) << 23)) != 0;
+    d.cuda_draft_graph = (f & (uint64_t(1) << 24)) != 0;
+    d.cuda_step_r64 = (f & (uint64_t(1) << 25)) != 0;
+    d.cuda_gpu_embed = (f & (uint64_t(1) << 26)) != 0;
+    d.cuda_bf16_tc_decode = (f & (uint64_t(1) << 27)) != 0;
+    d.cuda_moe_agg = (f & (uint64_t(1) << 28)) != 0;
+    d.cuda_agg_embed_bcast = (f & (uint64_t(1) << 29)) != 0;
+    d.cuda_agg_async_return = (f & (uint64_t(1) << 30)) != 0;
+    d.cuda_agg_defer_save = (f & (uint64_t(1) << 31)) != 0;
+    d.nvfp4_down_scatter = (f & (uint64_t(1) << 32)) != 0;
+    d.bulk_pin_mirror = (f & (uint64_t(1) << 33)) != 0;
+    d.bell_prearm = (f & (uint64_t(1) << 34)) != 0;
+    d.draft_graph = (f & (uint64_t(1) << 35)) != 0;
+    d.dense_q8_requant = (f & (uint64_t(1) << 36)) != 0;
+    d.cuda_gr_prefill_opt = (f & (uint64_t(1) << 37)) != 0;
+    d.cpu_nvfp4_avx512 = (f & (uint64_t(1) << 38)) != 0;
+    d.host_ram_guard_opt = (f & (uint64_t(1) << 39)) != 0;
+    d.dense_tc_skip_output_note = (f & (uint64_t(1) << 40)) != 0;
+    d.gr_q8_down_inject_pair = (f & (uint64_t(1) << 41)) != 0;
+    d.gr_norm_q8_fused = (f & (uint64_t(1) << 42)) != 0;
+    d.hc_fp8_gr_opt = (f & (uint64_t(1) << 43)) != 0;
+    d.hc_fp8_up_tc = (f & (uint64_t(1) << 44)) != 0;
+    d.cuda_kv_cow = (f & (uint64_t(1) << 45)) != 0;
+    d.cuda_copy_seq_batch = (f & (uint64_t(1) << 46)) != 0;
+    d.mtp_bf16_to_q8 = (f & (uint64_t(1) << 47)) != 0;
+    d.cuda_moe_hybrid_tc = (f & (uint64_t(1) << 48)) != 0;
+    d.coalesce_warm_unread = (f & (uint64_t(1) << 49)) != 0;
+    d.cuda_fuse_sh_gate_wide = (f & (uint64_t(1) << 50)) != 0;
+    d.wide_fast_n64 = (f & (uint64_t(1) << 51)) != 0;
+    d.qsa_pair_q8 = (f & (uint64_t(1) << 52)) != 0;
+    d.cuda_moe_iq3s_tc = (f & (uint64_t(1) << 53)) != 0;
+    d.cuda_qsa_topk_v2 = (f & (uint64_t(1) << 54)) != 0;
+    d.cuda_qsa_shared_pfx = (f & (uint64_t(1) << 55)) != 0;
+    d.cuda_draft_rows_graph = (f & (uint64_t(1) << 56)) != 0;
+    d.bco_cold_prefix_split = (f & (uint64_t(1) << 57)) != 0;
+    d.cpu_iq3_fast_vbmi = (f & (uint64_t(1) << 58)) != 0;
+    d.cuda_agg_async_stage = (f & (uint64_t(1) << 59)) != 0;
+    d.qsa_gather_epoch_reuse = (f & (uint64_t(1) << 60)) != 0;
+    d.cuda_pinned_park = (f & (uint64_t(1) << 61)) != 0;
+    d.win_low_ram_policy = (f & (uint64_t(1) << 62)) != 0;
+    d.align_cache_every = (f & (uint64_t(1) << 63)) != 0;
+}
+
+inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept {
+    d.nvfp4_gpu_group = (f & (uint64_t(1) << 0)) != 0;
+    d.cuda_moe_kquant_tc = (f & (uint64_t(1) << 1)) != 0;
+    d.win_read_cached_normal = (f & (uint64_t(1) << 2)) != 0;
+    d.cuda_agg_async_overlap = (f & (uint64_t(1) << 3)) != 0;
+    d.cuda_vmm_inplace_resize = (f & (uint64_t(1) << 4)) != 0;
+    d.cuda_moe_nvfp4_fused_aux = (f & (uint64_t(1) << 5)) != 0;
+    d.solo_leviathan_dcut = (f & (uint64_t(1) << 6)) != 0;
+    d.cuda_agg_bco = (f & (uint64_t(1) << 7)) != 0;
+    d.bco_multi_wave = (f & (uint64_t(1) << 8)) != 0;
+    d.bulk_pin_hot_rank = (f & (uint64_t(1) << 9)) != 0;
+    d.direct_bulk_swap = (f & (uint64_t(1) << 10)) != 0;
+    d.cuda_window_full_graph = (f & (uint64_t(1) << 11)) != 0;
+    d.cuda_shexp_side_overlap = (f & (uint64_t(1) << 12)) != 0;
+    d.cuda_gdn_mid_chain = (f & (uint64_t(1) << 13)) != 0;
+    d.prefill_q8_fuse = (f & (uint64_t(1) << 14)) != 0;
+    d.prefill_bf16_act = (f & (uint64_t(1) << 15)) != 0;
+    d.nvfp4_scatter_strip = (f & (uint64_t(1) << 16)) != 0;
+    d.nvfp4_x2_sm120 = (f & (uint64_t(1) << 17)) != 0;
+    d.q8_ws_tma_bk128 = (f & (uint64_t(1) << 18)) != 0;
+}
+
+inline uint32_t float_to_u32(float v) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+inline float u32_to_float(uint32_t bits) noexcept {
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+inline uint64_t double_to_u64(double v) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+inline double u64_to_double(uint64_t bits) noexcept {
+    double v = 0.0;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+struct ActiveCudaTierStore {
+    std::atomic<uint64_t> seq{0};
+    std::atomic<uint64_t> flags{uint64_t(1) << 11};  // nvfp4_fast = true (origin/main baseline)
+    std::atomic<uint64_t> flags_hi{0};               // logical bits 64..127
+    std::atomic<int32_t> win_mirror{-1};
+    std::atomic<int32_t> win_read_ahead{-1};
+    std::atomic<int32_t> pinned_row_ring_mib{0};
+    std::atomic<uint32_t> draft_boost_bits{0};
+    std::atomic<int32_t> cuda_agg_win_outer{0};
+    std::atomic<int32_t> cuda_agg_ring_stage{0};
+    std::atomic<int32_t> cuda_agg_ring_stage_cap_mib{0};
+    std::atomic<int32_t> ple_win_stride{0};
+    std::atomic<int32_t> partial_writing_chunk{0};
+    std::atomic<int32_t> cuda_pinned_park_mib{0};
+    std::atomic<int32_t> win_pvm_stage{0};
+    std::atomic<int32_t> default_prompt_batch{0};
+    std::atomic<int32_t> default_solo_prompt_batch{0};
+    std::atomic<int32_t> q8_prefill_grp{0};
+    std::atomic<int32_t> mtp_draft_tier0_rows{0};
+    std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
+};
+
+inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
+    static ActiveCudaTierStore store{};
+    return store;
+}
+
+}  // namespace detail
+
+/// Publish the active runtime CUDA tier defaults snapshot (thread-safe, tear-free).
+inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
+    detail::ActiveCudaTierStore& st = detail::active_cuda_tier_store();
+    uint64_t cur = st.seq.load(std::memory_order_relaxed);
+    for (;;) {
+        if ((cur & 1u) != 0u) {
+            cur = st.seq.load(std::memory_order_relaxed);
+            continue;
+        }
+        if (st.seq.compare_exchange_weak(cur, cur + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+    // Release fence ensures the odd sequence write is ordered before all relaxed payload stores on
+    // weakly-ordered architectures (ARM64 / C++17 abstract machine), pairing with the reader's acquire fence.
+    std::atomic_thread_fence(std::memory_order_release);
+    st.flags.store(detail::pack_cuda_tier_flags(d), std::memory_order_relaxed);
+    st.flags_hi.store(detail::pack_cuda_tier_flags_hi(d), std::memory_order_relaxed);
+    st.win_mirror.store(static_cast<int32_t>(d.win_mirror_default), std::memory_order_relaxed);
+    st.win_read_ahead.store(static_cast<int32_t>(d.win_read_ahead_default), std::memory_order_relaxed);
+    st.pinned_row_ring_mib.store(static_cast<int32_t>(d.pinned_row_ring_mib), std::memory_order_relaxed);
+    st.draft_boost_bits.store(detail::float_to_u32(d.draft_cache_boost), std::memory_order_relaxed);
+    st.cuda_agg_win_outer.store(static_cast<int32_t>(d.cuda_agg_win_outer), std::memory_order_relaxed);
+    st.cuda_agg_ring_stage.store(static_cast<int32_t>(d.cuda_agg_ring_stage), std::memory_order_relaxed);
+    st.cuda_agg_ring_stage_cap_mib.store(static_cast<int32_t>(d.cuda_agg_ring_stage_cap_mib),
+                                         std::memory_order_relaxed);
+    st.ple_win_stride.store(static_cast<int32_t>(d.ple_win_stride), std::memory_order_relaxed);
+    st.partial_writing_chunk.store(static_cast<int32_t>(d.partial_writing_chunk), std::memory_order_relaxed);
+    st.cuda_pinned_park_mib.store(static_cast<int32_t>(d.cuda_pinned_park_mib), std::memory_order_relaxed);
+    st.win_pvm_stage.store(static_cast<int32_t>(d.win_pvm_stage), std::memory_order_relaxed);
+    st.default_prompt_batch.store(static_cast<int32_t>(d.default_prompt_batch), std::memory_order_relaxed);
+    st.default_solo_prompt_batch.store(static_cast<int32_t>(d.default_solo_prompt_batch), std::memory_order_relaxed);
+    st.q8_prefill_grp.store(static_cast<int32_t>(d.q8_prefill_grp), std::memory_order_relaxed);
+    st.mtp_draft_tier0_rows.store(static_cast<int32_t>(d.mtp_draft_tier0_rows), std::memory_order_relaxed);
+    st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
+    st.seq.store(cur + 2u, std::memory_order_release);
+}
+
+/// Read the active runtime CUDA tier defaults snapshot (lock-free, tear-free).
+inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
+    const detail::ActiveCudaTierStore& st = detail::active_cuda_tier_store();
+    for (;;) {
+        const uint64_t s1 = st.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) continue;
+        const uint64_t flags = st.flags.load(std::memory_order_relaxed);
+        const uint64_t flags_hi = st.flags_hi.load(std::memory_order_relaxed);
+        const int32_t wm = st.win_mirror.load(std::memory_order_relaxed);
+        const int32_t wra = st.win_read_ahead.load(std::memory_order_relaxed);
+        const int32_t prr = st.pinned_row_ring_mib.load(std::memory_order_relaxed);
+        const uint32_t db = st.draft_boost_bits.load(std::memory_order_relaxed);
+        const int32_t awo = st.cuda_agg_win_outer.load(std::memory_order_relaxed);
+        const int32_t ars = st.cuda_agg_ring_stage.load(std::memory_order_relaxed);
+        const int32_t arsc = st.cuda_agg_ring_stage_cap_mib.load(std::memory_order_relaxed);
+        const int32_t pws = st.ple_win_stride.load(std::memory_order_relaxed);
+        const int32_t pwc = st.partial_writing_chunk.load(std::memory_order_relaxed);
+        const int32_t cppm = st.cuda_pinned_park_mib.load(std::memory_order_relaxed);
+        const int32_t wps = st.win_pvm_stage.load(std::memory_order_relaxed);
+        const int32_t dpb = st.default_prompt_batch.load(std::memory_order_relaxed);
+        const int32_t dspb = st.default_solo_prompt_batch.load(std::memory_order_relaxed);
+        const int32_t qpg = st.q8_prefill_grp.load(std::memory_order_relaxed);
+        const int32_t mdtr = st.mtp_draft_tier0_rows.load(std::memory_order_relaxed);
+        const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
+        if (s1 == s2) {
+            CudaTierDefaults d{};
+            detail::unpack_cuda_tier_flags(flags, d);
+            detail::unpack_cuda_tier_flags_hi(flags_hi, d);
+            d.win_mirror_default = static_cast<int>(wm);
+            d.win_read_ahead_default = static_cast<int>(wra);
+            d.pinned_row_ring_mib = static_cast<int>(prr);
+            d.draft_cache_boost = detail::u32_to_float(db);
+            d.cuda_agg_win_outer = static_cast<int>(awo);
+            d.cuda_agg_ring_stage = static_cast<int>(ars);
+            d.cuda_agg_ring_stage_cap_mib = static_cast<int>(arsc);
+            d.ple_win_stride = static_cast<int>(pws);
+            d.partial_writing_chunk = static_cast<int>(pwc);
+            d.cuda_pinned_park_mib = static_cast<int>(cppm);
+            d.win_pvm_stage = static_cast<int>(wps);
+            d.default_prompt_batch = static_cast<int>(dpb);
+            d.default_solo_prompt_batch = static_cast<int>(dspb);
+            d.q8_prefill_grp = static_cast<int>(qpg);
+            d.mtp_draft_tier0_rows = static_cast<int>(mdtr);
+            d.solo_dcut_min_slope = detail::u64_to_double(sdms);
+            return d;
+        }
+    }
+}
+
+/// Reset the active runtime CUDA tier defaults snapshot to the exact pre-Phase-4 baseline.
+inline void reset_active_cuda_tier_defaults() noexcept {
+    set_active_cuda_tier_defaults(CudaTierDefaults{});
+}
+
+// ---- Multi-engine owner-stack registration for active_cuda_tier_defaults() ----
+
+/// Register or update `owner` on the mutex-protected owner stack (moving an existing entry to the top)
+/// and publish the stack top to active_cuda_tier_defaults().
+void register_cuda_tier_owner(const void* owner, const CudaTierDefaults& d) noexcept;
+
+/// Remove `owner` from the owner stack and publish the new stack top (or baseline defaults if empty).
+void unregister_cuda_tier_owner(const void* owner) noexcept;
+
+/// Lookup `owner`'s currently registered defaults on the owner stack; returns false if not registered.
+bool find_cuda_tier_owner(const void* owner, CudaTierDefaults& out) noexcept;
+
+// ---- Test overrides & startup diagnostics ----
+
+/// Test-only runtime topology override (copies *topo; pass nullptr to reset to real hardware).
+void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo);
+
+/// Test-only runtime override for cuda_autotune_enabled(): -1 = env, 0 = off, 1 = on.
+inline void set_cuda_autotune_override_for_test(int mode) noexcept {
+    detail::cuda_autotune_override_ref().store(mode, std::memory_order_release);
+}
+
+/// Test-only runtime override for cuda_win8g_low_ram_enabled(): -1 = env, 0 = off, 1 = on.
+void set_cuda_win8g_low_ram_override_for_test(int mode);
+
+/// Print one concise startup CUDA topology summary line to stderr.
+void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc = false);
+
+}  // namespace strata::poly::cuda_detail

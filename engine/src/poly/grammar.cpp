@@ -462,7 +462,10 @@ bool PolyGrammarEngine::compile(const std::string& gid, const std::string& kind,
         const auto it = cache_map_.find(gid);
         if (it == cache_map_.end()) return false;
         const auto& entry = *it->second;
-        if (entry.kind != kind || entry.strict != strict || entry.payload_hash != payload_hash) return false;
+        if (entry.kind != kind || entry.strict != strict || entry.payload_hash != payload_hash ||
+            entry.schema_json != schema_json) {
+            return false;
+        }
         lru_.splice(lru_.begin(), lru_, it->second);
         return true;
     };
@@ -502,7 +505,7 @@ bool PolyGrammarEngine::compile(const std::string& gid, const std::string& kind,
         }
         compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         auto ptr = std::make_shared<xgrammar::CompiledGrammar>(std::move(compiled));
-        CacheEntry entry{gid, kind, strict, payload_hash, std::move(ptr)};
+        CacheEntry entry{gid, kind, strict, payload_hash, schema_json, std::move(ptr)};
         std::lock_guard<std::mutex> lock(cache_mu_);
         const auto it = cache_map_.find(gid);
         if (it != cache_map_.end()) {

@@ -45,6 +45,8 @@ protected:
     size_t recurrent_floats() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     size_t extra_bytes() const override;
+    void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
     void assign_scratch() override;
@@ -115,6 +117,8 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override;
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN
     static constexpr int kBlocks = 4;   ///< the most residual streams before the current one
 
@@ -185,6 +189,13 @@ private:
     bool moe_sum_later(int n) const override { return n >= 1 && n <= kConvFew && whole_rec_ && !bell_ && !rows_of_; }
     bool bells() const override { return true; }
     bool metal_bell_defer_ok() const override { return defer_inject_fo_; }
+    uint64_t subsystem_vram_bytes() const override {
+        uint64_t total = 0;
+        for (const auto& p : basinkvs_) {
+            if (p) total = vram_saturating_add(total, p->vram_bytes());
+        }
+        return total;
+    }
     // follow()'s half-life: 32 tokens, not 128.  Replayed on routing traces of 18 answers (code, chat and prose
     // after 2K-32K prompts, 512 tokens each, IQ4_NL on an 8 GB RTX 2070), the experts found in VRAM went from 80.7%
     // to 82.3% at 2 swaps a token instead of 0.6: an answer moves from topic to topic faster than 128 tokens follow.
@@ -346,6 +357,7 @@ private:
     float* home_[kBlocks + 2] = {};   ///< bl_, bank_ and bank_out_ in the scratch, where carry_at(nullptr) puts them
     float* ds_home_ = nullptr;         ///< ds_tap_ in the scratch, likewise
     static constexpr int kDsTaps = 4;  ///< ds_tap_'s blocks of rows_ rows: three layer runs' inputs, the final state
+    void save_slot_swa(const Slot& s, int64_t pos, uint8_t* dst);
     void save_slots(int il, int pass, int64_t pos, uint8_t* dst);
     float* in_[3] = {};
     float* xin_[3] = {};

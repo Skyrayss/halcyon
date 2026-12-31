@@ -1,5 +1,6 @@
 # Copied from Basalt v0.9.0 (MIT, Copyright (c) 2026 Jesús Gulfo): serve/session_fifo.py
-# Kept verbatim; see NOTICE and third_party/basalt/LICENSE.
+# Extended by Halcyon (arrival-order tickets, cancel(), immediate hand-over on task settle);
+# see NOTICE and third_party/basalt/LICENSE.
 """Session-sticky turn queue for the single-slot engine.
 
 The plain FIFO hands the slot to whichever request arrived first. With two conversations open (two Pi tasks), every
@@ -18,11 +19,12 @@ import time
 
 
 class _Waiter:
-    __slots__ = ("session", "tid")
+    __slots__ = ("session", "tid", "seq")
 
-    def __init__(self, session, tid):
+    def __init__(self, session, tid, seq=0):
         self.session = session
         self.tid = tid
+        self.seq = seq
 
 
 class SessionFifo:
@@ -43,6 +45,11 @@ class SessionFifo:
         self._current: str | None = None      # session of the last holder (None: it named no session)
         self._released_at = 0.0
         self._waiters: list[_Waiter] = []
+        # arrival order ticket: a waiter that times out (acquire(timeout=...)) and comes back keeps
+        # its place in the queue instead of being re-appended behind everyone else (the keep-alive
+        # loop in _wait_turn re-acquires every QUEUE_BEAT_S, so without this the order of several
+        # waiting sessions shuffled every 10 s).
+        self._next_seq = 1
 
     def _session_active(self, sid: str | None) -> bool:
         """The session's task is running, as Pi's session-activity extension last said (with a fresh heartbeat)."""
@@ -66,7 +73,7 @@ class SessionFifo:
                 return None
             if self._hold_s > 0 and time.monotonic() - self._released_at < self._hold_s:
                 return None
-        return self._waiters[0]
+        return min(self._waiters, key=lambda w: w.seq)
 
     def _hold_left(self) -> float | None:
         """Seconds until the current session's hold lapses, or None when there is no hold."""
@@ -77,7 +84,8 @@ class SessionFifo:
                 return max(0.0, self._hold_s - (time.monotonic() - self._released_at))
         return None
 
-    def acquire(self, blocking: bool = True, timeout: float | None = None, session: str | None = None) -> bool:
+    def acquire(self, blocking: bool = True, timeout: float | None = None, session: str | None = None,
+                ticket: list | None = None) -> bool:
         with self._cv:
             if not self._held and not self._waiters:
                 # fast path, unless the slot is still held for another session (the hold after its last reply):
@@ -91,8 +99,22 @@ class SessionFifo:
                     return True
             if not blocking:
                 return False
-            w = _Waiter(session, threading.get_ident())
-            self._waiters.append(w)
+            keep = ticket[0] if (ticket and ticket[0]) else 0
+            w = None
+            if keep:
+                for cand in self._waiters:
+                    if cand.seq == keep:
+                        w = cand
+                        break
+            if w is None:
+                w = _Waiter(session, threading.get_ident(), keep or self._next_seq)
+                if not keep:
+                    self._next_seq += 1
+                self._waiters.append(w)
+                if ticket is not None and not ticket:
+                    ticket.append(w.seq)
+                elif ticket is not None and not ticket[0]:
+                    ticket[0] = w.seq
             deadline = None if timeout is None or timeout < 0 else time.monotonic() + timeout
             try:
                 while True:
@@ -107,8 +129,17 @@ class SessionFifo:
                     if deadline is not None:
                         left = deadline - time.monotonic()
                         if left <= 0:
-                            if w in self._waiters:
-                                self._waiters.remove(w)
+                            # A caller with a ticket keeps its waiter queued (the keep-alive loop in
+                            # _wait_turn re-acquires with the same ticket, so several waiting sessions
+                            # keep their arrival order across retries) and must cancel() it when it
+                            # gives up.  A caller without a ticket (a plain acquire(timeout=...), as
+                            # _turn() and the grammar compile use) has no way to come back for this
+                            # waiter: leaving it in the queue would hand the slot to a waiter nobody
+                            # is waiting on and stall every request behind it.
+                            if ticket is None:
+                                if w in self._waiters:
+                                    self._waiters.remove(w)
+                                    self._cv.notify_all()
                             return False
                         wait = left if wait is None else min(wait, left)
                     if wait is not None and wait <= 0:
@@ -120,14 +151,29 @@ class SessionFifo:
                     self._cv.notify_all()
                 raise
 
+    def cancel(self, ticket) -> None:
+        """Drop a queued waiter (the caller gave up while waiting); ticket is the list from acquire()."""
+        seq = ticket[0] if (ticket and ticket[0]) else 0
+        if not seq:
+            return
+        with self._cv:
+            before = len(self._waiters)
+            self._waiters = [w for w in self._waiters if w.seq != seq]
+            if len(self._waiters) != before:
+                self._cv.notify_all()
+
     def set_activity(self, session: str, active: bool) -> None:
         """Pi's session-activity extension: is this session's task still running (agent_start / agent_settled)?"""
         with self._cv:
             self._activity[session] = (bool(active), time.monotonic())
             if session == self._current and not active:
-                # the task settled (final answer, manual stop, shutdown): the short hold starts now
+                # the task settled (final answer, manual stop, shutdown): the session's task is
+                # done -- hand the slot to the next session at once instead of holding it for
+                # idle_s (60 s) more.  (Halcyon: the user wants one session's task to finish and
+                # deliver before the other starts; the idle_s hold made the next session wait a
+                # full minute after the settled one had nothing left to ask.)
                 self._released_at = time.monotonic()
-                self._hold_s = self.idle_s
+                self._hold_s = 0.0
             self._cv.notify_all()
 
     def note_reply(self, had_tool: bool) -> None:

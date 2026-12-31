@@ -102,6 +102,13 @@ bool env_enabled() noexcept;
 /// Test override: -1 = read env, 0 = force OFF, 1 = force ON.
 void set_override(int mode) noexcept;
 
+/// True when STRATA_POLY_HC_FP8_UP_TC=1 is set in the environment (or overridden via up_tc_override for tests).
+/// Default OFF; always false on HIP, Metal, and SYCL.
+bool up_tc_enabled() noexcept;
+
+/// Test override for STRATA_POLY_HC_FP8_UP_TC: -1 = read env, 0 = force OFF, 1 = force ON.
+void up_tc_override(int mode) noexcept;
+
 /// Pre-initializes kernel attributes on the active device before CUDA Graph capture (no-op if unsupported).
 void warm() noexcept;
 
@@ -122,6 +129,10 @@ inline size_t decode_cnt_bytes(int hc_lr, int hc) noexcept {
 /// Quantizes FP32 rows [rows, cols] (`cols % 32 == 0`) into packed FP8 E4M3 codes + per-128 FP32 scales in `act_buf`.
 void quantize_act_f32(const float* x, void* act_buf, int rows, int cols, void* stream);
 
+/// Dequantizes a packed row-scaled FP8 E4M3 weight matrix [n_out, n_in] into contiguous BF16 [n_out, n_in]
+/// (`e4m3_to_float(code) * scale[row]`, round-to-nearest-even).
+void dequant_bf16(const void* w_fp8, int n_out, int n_in, uint16_t* dst_bf16, void* stream);
+
 /// General row-scaled FP8 E4M3 GEMM using pre-quantized activations in `act_buf`:
 ///   y[rows, n_out] = act[rows, n_in] * W_fp8[n_out, n_in]^T.
 /// Automatically selects 64x128 FP8 TC (2 CTAs/SM) for wide/prefill and narrow TC tile for small `rows`.
@@ -133,12 +144,17 @@ void gemm(const void* w_fp8, const float* x, void* act_buf, float* y, int n_in, 
 /// Fused Qwen4 HC residual-write (optional) + per-stream RMSNorm + E4M3 activation encoding:
 ///   When `block_out != nullptr && prev_inject != nullptr`:
 ///     r_io[t, c, d] += block_out[t, d] * 2 * sigmoid(prev_inject[t, c] / hc)
-///   Always writes:
+///   When `xn != nullptr`:
 ///     xn[t, c, d] = r_io[t, c, d] * rsqrt(mean(r_io[t, c]^2) + eps) * w_norm[c, d]
-///     act_buf     = E4M3 + per-128 FP32 scale encoding of xn[0..rows-1, 0..hc*n_embd-1]
+///   When `out_inv != nullptr`:
+///     out_inv[t * hc + c] = rsqrt(mean(r_io[t, c]^2) + eps)
+///   Always writes:
+///     act_buf     = E4M3 + per-128 FP32 scale encoding of normalized r_io * w_norm [0..rows-1, 0..hc*n_embd-1]
+/// Note: `xn == nullptr` requires `(n_embd % 128) == 0`.
 /// Safe for CUDA Graph capture and PDL.
 void norm_encode(float* r_io, const float* block_out, const float* prev_inject, const float* w_norm,
-                 float* xn, void* act_buf, int n_embd, int hc, int rows, float eps, void* stream);
+                 float* xn, void* act_buf, int n_embd, int hc, int rows, float eps, void* stream,
+                 float* out_inv = nullptr);
 
 /// Fused Qwen4 HC FP8 decode down(+inject) projection with PDL weight preload, deterministic split-K,
 /// SiLU(y / hc), optional `out_inj` split, and optional direct Q8_1 quantization of `gr_lo` (for hybrid Q6_K up).
@@ -152,5 +168,15 @@ bool down_silu_encode_pdl(const void* w_down_fp8, const void* act_buf, float* gr
 /// Requires `1 <= rows <= kMaxDecodeRows`, `n_embd % 32 == 0`, `hc_lr % 32 == 0`, `1 <= hc <= 8`.
 bool up_gate_mean_pdl(const void* w_up_fp8, const float* gr_lo, const float* gr_xn,
                       float* out_mixed, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Fused Qwen4 HC prefill up projection + gated stream mean using native FP8 E4M3 Tensor Cores (m16n8k32)
+/// directly on row-scaled FP8 `wup_codes` + `wup_scales` (recomputing xn from r, rs, w_norm without materializing
+/// the FP32 gate or BF16 weight copy). Reuses caller `scratch` for per-row E4M3-quantized `lo`
+/// (`n * K + align16(n * sizeof(float))` bytes). Returns false (so caller falls back cleanly) when opt-in
+/// `STRATA_POLY_HC_FP8_UP_TC` is off, device < sm_89 or HIP, or shape/alignment/scratch preconditions fail.
+bool gr_up_mean_tc(const float* lo, const uint8_t* wup_codes, const float* wup_scales,
+                   const float* r, const float* rs, const float* w_norm,
+                   float* mixed, void* mixed_xq, void* scratch, size_t scratch_bytes,
+                   int n, int n_embd, int K, int hc, void* stream);
 
 }  // namespace strata::poly::hc_fp8

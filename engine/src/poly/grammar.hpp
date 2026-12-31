@@ -144,6 +144,7 @@ private:
         std::string kind;
         bool strict;
         size_t payload_hash;
+        std::string schema_json;
         std::shared_ptr<xgrammar::CompiledGrammar> compiled;
     };
     mutable std::list<CacheEntry> lru_;

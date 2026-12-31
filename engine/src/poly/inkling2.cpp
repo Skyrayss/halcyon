@@ -1,8 +1,11 @@
 // src/poly/inkling2.cpp - the layers of Inkling 2 with a looped core.  The reference for the math is llama.cpp's
 // inkling2 graph (src/models/inkling2.cpp and inkling2-loop.cpp).
 #include "inkling2.hpp"
+#include "dspark_q8.hpp"
+#include "poly_env.hpp"
 
 #include "runtime.hpp"
+#include "swa_ring_watermark.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/fp16.hpp"
@@ -234,21 +237,18 @@ void Inkling2::load_geometry() {
     lane_slots_ = true;
     independent_rows_ = true;
 #if defined(STRATA_GPU_METAL)
-    const char* multi = std::getenv("STRATA_POLY_INKLING_BELL_MULTI");
-    inkling_bell_multi_ = multi && multi[0] == '1' && multi[1] == '\0';
-    const char* generic = std::getenv("STRATA_POLY_BELL_MULTI");
-    if (generic && generic[0] == '0') inkling_bell_multi_ = false;
+    inkling_bell_multi_ = env::env_flag_default("STRATA_POLY_INKLING_BELL_MULTI", false, env::BoolParse::ExactOne);
+    if (!env::env_flag_default("STRATA_POLY_BELL_MULTI", true)) inkling_bell_multi_ = false;
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    const char* multi = std::getenv("STRATA_POLY_INKLING_BELL_MULTI");
-    inkling_bell_multi_ = multi && multi[0] == '1' && multi[1] == '\0';
+    inkling_bell_multi_ = env::env_flag_default("STRATA_POLY_INKLING_BELL_MULTI", false, env::BoolParse::ExactOne);
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
     // copies (kernel_tables_).  The same tables reach the same buffers, so the results are the same.  Measured on
     // CUDA only; STRATA_INK_KERNEL_TABLES=0 turns it off.
     {
-        const char* v = std::getenv("STRATA_INK_KERNEL_TABLES");
-        kernel_tables_ = !(v && std::string(v) == "0");
+        const char* v = env::env_str("STRATA_INK_KERNEL_TABLES");
+        kernel_tables_ = !(v && std::strcmp(v, "0") == 0);
     }
 #endif
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
@@ -264,9 +264,9 @@ void Inkling2::load_geometry() {
                                  : 0;
     if (attn_type_) guess_type_ = attn_type_;
     ctrl_bf16_ = opt_.loop_bf16;
-    if (const char* v = std::getenv("STRATA_INK_LOOP_BF16"); v && *v) ctrl_bf16_ = std::atoi(v) != 0;
+    if (const char* v = env::env_nonempty_str("STRATA_INK_LOOP_BF16")) ctrl_bf16_ = std::atoi(v) != 0;
     loopcd_hidden_ = opt_.loopcd_hidden;
-    if (const char* v = std::getenv("STRATA_INK_LOOPCD_HIDDEN"); v && *v) {
+    if (const char* v = env::env_nonempty_str("STRATA_INK_LOOPCD_HIDDEN")) {
         char* end = nullptr;
         const float x = std::strtof(v, &end);
         if (end == v || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 1.f)
@@ -280,7 +280,7 @@ void Inkling2::load_geometry() {
         std::fprintf(stderr, "strata-poly: LoopCD-Hidden active (omega=%.4f, passes=%d)\n", loopcd_hidden_, n_pass_);
     }
     if (opt_.defer_rank >= 0) {
-        if (const char* v = std::getenv("STRATA_DEFER_SCOPE"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_DEFER_SCOPE")) {
             const std::string s(v);
             if (s == "same_pass" || s == "auto") defer_scope_ = DeferScope::kSamePass;
             else if (s == "block") defer_scope_ = DeferScope::kBlock;
@@ -289,7 +289,7 @@ void Inkling2::load_geometry() {
             else if (s == "all") defer_scope_ = DeferScope::kAll;
             else throw std::runtime_error("invalid STRATA_DEFER_SCOPE (expected same_pass, block, post, no_loop, or all): " + s);
         }
-        if (const char* v = std::getenv("STRATA_DEFER_INJECT"); v && *v) {
+        if (const char* v = env::env_nonempty_str("STRATA_DEFER_INJECT")) {
             const std::string s(v);
             if (s == "exact" || s == "auto") defer_inject_fo_ = false;
             else if (s == "fo" || s == "naive") defer_inject_fo_ = true;
@@ -304,15 +304,15 @@ void Inkling2::load_geometry() {
     // it cost more KL a matrix than those types do.  Unset or =fp16: the FP16 kernel, as before.  Other models never
     // ask, so their IQ1_S products stay on the FP16 kernel.
     {
-        const char* v = std::getenv("STRATA_PREFILL_IQ1S");
-        kernels::gemm_iq_i8_allow(19, v && std::string(v) == "int8");
+        const char* v = env::env_str("STRATA_PREFILL_IQ1S");
+        kernels::gemm_iq_i8_allow(19, v && std::strcmp(v, "int8") == 0);
     }
     // MXFP4 (UD-Q2_K_XL's down in one layer) on the int8 prompt kernel, as the file's other types already are on
     // Ampere and newer (i8_mma.cuh: activations int8 a 32 values); STRATA_PREFILL_MXFP4=fp16 keeps it on the FP16
     // kernel.  Other models never ask, so their MXFP4 products stay on the FP16 kernel.
     {
-        const char* v = std::getenv("STRATA_PREFILL_MXFP4");
-        kernels::gemm_iq_i8_allow(39, !(v && std::string(v) == "fp16"));
+        const char* v = env::env_str("STRATA_PREFILL_MXFP4");
+        kernels::gemm_iq_i8_allow(39, !(v && std::strcmp(v, "fp16") == 0));
     }
     // Q2_0 matrices whose rows are whole 64-value blocks but not whole stages of 256 (UD-Q2_K_XL's down in 12 layers,
     // rows of 1,152) on the int8 prompt kernel, as the type already is in rows of whole 256s and as the file's other
@@ -348,7 +348,7 @@ void Inkling2::load_geometry() {
     // STRATA_KV_INT8=1 (the name of Kolibri's opt-in and of our first engine's), with --kv q8_0: a decoded token (a
     // call of one row, or a window's guesses; never a prompt's rows) of a full layer that reads 32,768 keys or more
     // takes its scores by __dp4a, its queries quantized to Q8_0 codes too (InkAttn::int8_dot).  Opt-in: other bits.
-    if (const char* e = std::getenv("STRATA_KV_INT8"); e && std::atoi(e) != 0) {
+    if (const char* e = env::env_nonempty_str("STRATA_KV_INT8"); e && std::atoi(e) != 0) {
         int8_dot_ = kvq8_;
         std::fprintf(stderr, "strata-poly: STRATA_KV_INT8: %s\n",
                      int8_dot_ ? "scores of tokens past 32K keys by __dp4a on the q8_0 cache"
@@ -681,8 +681,8 @@ std::vector<uint8_t> repack_sf4_to_nvfp4(const uint8_t* q, const uint8_t* s, uin
 }
 
 bool ds2_quant_bf16_to_q8() {
-    const char* v = std::getenv("STRATA_DS2_QUANT");
-    if (!v || !*v) return true;
+    const char* v = env::env_nonempty_str("STRATA_DS2_QUANT");
+    if (!v) return true;
     return std::strcmp(v, "bf16") != 0 && std::strcmp(v, "BF16") != 0 && std::strcmp(v, "0") != 0 &&
            std::strcmp(v, "none") != 0;
 }
@@ -1040,7 +1040,7 @@ void Inkling2::ds_load2() {
     h_ds_row_ = (float*) hmalloc(E * 4, "pinned memory");
     h_ds_at_ = (long long*) hmalloc((2 * kDsRows + 1) * sizeof(long long), "pinned memory");
     // Optional 32K (or custom) vocabulary shortlist (binary array of uint32_t token IDs) for fast screened top-k.
-    if (const char* sl_path = std::getenv("STRATA_DS2_SHORTLIST"); sl_path && *sl_path) {
+    if (const char* sl_path = env::env_nonempty_str("STRATA_DS2_SHORTLIST")) {
         std::ifstream sf(sl_path, std::ios::binary | std::ios::ate);
         if (!sf) throw std::runtime_error(std::string(sl_path) + ": cannot open DFlash2 shortlist");
         const size_t sz = (size_t) sf.tellg();
@@ -1057,14 +1057,12 @@ void Inkling2::ds_load2() {
     {   // The screened head: 2-bit copies of the output matrix (Q8_0, Q4_K, or Q5_K [vocabulary][2304]) score every
         // token (or shortlist) once for all the block's rows, then the best rows are scored exactly
         // (ds2_screen_topk()).  STRATA_DS2_SCREEN=0 turns it off, =1 forces it on.
-        const char* env = std::getenv("STRATA_DS2_SCREEN");
-        const bool env_set = env && *env;
 #if defined(STRATA_GPU_METAL)
         const bool def_on = !is_metal_small_ram() || ds2_short_n_ > 0;
 #else
         const bool def_on = every_expert_fits() || ds2_short_n_ > 0;
 #endif
-        const bool want = env_set ? env[0] != '0' : def_on;
+        const bool want = env::env_flag_default("STRATA_DS2_SCREEN", def_on);
         const bool head_ok = output_.type == 8u || output_.type == 12u || output_.type == 13u;
         ds2_screen_ = want && head_ok && n_embd_ == 2304;
         if (ds2_screen_) {
@@ -1079,10 +1077,10 @@ void Inkling2::ds_load2() {
 
 void Inkling2::ds_load_single_sync() {
     if (!ds2_) return;   // single-sync GPU accept+propose targets DFlash2's stateless selector
-    const char* env = std::getenv("STRATA_SINGLE_SYNC");
-    if (env && env[0] == '0') return;
+    const char* env_v = env::env_nonempty_str("STRATA_SINGLE_SYNC");
+    if (env_v && env_v[0] == '0') return;
 #if defined(STRATA_GPU_METAL)
-    if ((!env || !*env) && is_metal_small_ram()) return;
+    if (!env_v && is_metal_small_ram()) return;
 #endif
     if (next_ || !tok_embd_ || tok_row_ == 0) return;
     const bool type_ok = tok_type_ == kTypeF32 || tok_type_ == 1u || tok_type_ == kTypeBF16 ||
@@ -1105,7 +1103,7 @@ int Inkling2::draft_block_cap() const {
 #else
     int cap = ds_block_;
 #endif
-    if (const char* ev = std::getenv("STRATA_DS_CAP"); ev && *ev) {
+    if (const char* ev = env::env_nonempty_str("STRATA_DS_CAP")) {
         const int v = std::atoi(ev);
         if (v >= 2 && v <= ds_block_) cap = v;
     }
@@ -1199,11 +1197,25 @@ void Inkling2::ds_load() {
         ck(cudaMemcpy(ds_alpha_, al, sizeof(al), cudaMemcpyHostToDevice), "the drafter");
     }
     {   // mask_embd.weight: [E] (shared across draft slots) or [E, ds_block_ - 1] (one row per draft slot)
+        // Supports F32 (Unsloth DSpark) and Q8_0 (ISTA-DASLab GSQ-RCO DSpark, #589).
         const TensorInfo* mt = f.find("mask_embd.weight");
-        if (mt && mt->type == kTypeF32 && !mt->shape.empty() && mt->shape[0] == E &&
-            mt->elements() == E * (uint64_t) (ds_block_ - 1)) {
+        const uint64_t multi_elems = E * (uint64_t) (ds_block_ - 1);
+        const bool is_multi = mt && !mt->shape.empty() && mt->shape[0] == E && mt->elements() == multi_elems;
+        if (is_multi && mt->type == kTypeF32) {
             ds_mask_multi_ = true;
             ds_mask_ = (float*) to_dev(mt);
+        } else if (is_multi && mt->type == kDsparkTypeQ8_0) {
+            ds_mask_multi_ = true;
+            f.payload(*mt);
+            const auto deq = dequant_q8_0_to_f32(f.data(*mt), (size_t) multi_elems);
+            ds_mask_ = (float*) dmalloc(deq.size() * sizeof(float), "the drafter");
+            ck(cudaMemcpy(ds_mask_, deq.data(), deq.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+        } else if (mt && mt->type == kDsparkTypeQ8_0 && mt->elements() == E) {
+            ds_mask_multi_ = false;
+            f.payload(*mt);
+            const auto deq = dequant_q8_0_to_f32(f.data(*mt), (size_t) E);
+            ds_mask_ = (float*) dmalloc(deq.size() * sizeof(float), "the drafter");
+            ck(cudaMemcpy(ds_mask_, deq.data(), deq.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
         } else {
             ds_mask_multi_ = false;
             ds_mask_ = f32("mask_embd.weight", E);
@@ -1212,27 +1224,39 @@ void Inkling2::ds_load() {
     ds_norm_ = f32("output_norm.weight", E);
     ds_mnorm_ = f32(f.find("markov_ctx_norm.weight") ? "markov_ctx_norm.weight" : "dspark_norm.weight", E);
     ds_jb_ = f32("joint_proj.bias", 3 * R);
-    {   // markov_w1.weight: [R, V] or [R, n_unpadded_] (zero-padded to V on device)
+    {   // markov_w1.weight: [R, V] or [R, n_unpadded_] (BF16 or Q8_0, zero-padded to V on device; #589)
         const TensorInfo* w1 = f.find("markov_w1.weight");
-        if (!w1 || w1->type != kTypeBF16 || w1->shape.size() != 2 || w1->shape[0] != R ||
-            (w1->shape[1] != V && w1->shape[1] != (uint64_t) n_unpadded_))
+        if (!w1 || (w1->type != kTypeBF16 && w1->type != kDsparkTypeQ8_0) || w1->shape.size() != 2 ||
+            w1->shape[0] != R || (w1->shape[1] != V && w1->shape[1] != (uint64_t) n_unpadded_))
             throw std::runtime_error(opt_.draft_model + ": markov_w1.weight is " + (w1 ? shape_of(*w1) : "missing"));
-        const size_t src_bytes = f.payload(*w1);
         const size_t dst_bytes = (size_t) V * (size_t) R * 2;
         ds_w1_ = (uint16_t*) dmalloc(dst_bytes, "the drafter");
-        if (src_bytes < dst_bytes) ck(cudaMemset(ds_w1_, 0, dst_bytes), "the drafter");
-        ck(cudaMemcpy(ds_w1_, f.data(*w1), src_bytes, cudaMemcpyHostToDevice), "the drafter");
+        if (w1->type == kTypeBF16) {
+            const size_t src_bytes = f.payload(*w1);
+            if (src_bytes < dst_bytes) ck(cudaMemset(ds_w1_, 0, dst_bytes), "the drafter");
+            ck(cudaMemcpy(ds_w1_, f.data(*w1), src_bytes, cudaMemcpyHostToDevice), "the drafter");
+        } else {
+            f.payload(*w1);
+            const auto bf = dequant_q8_0_to_bf16(f.data(*w1), R, w1->shape[1], V);
+            ck(cudaMemcpy(ds_w1_, bf.data(), dst_bytes, cudaMemcpyHostToDevice), "the drafter");
+        }
     }
     {   // the recurrence's projection by its inputs: [state ; previous token's row] | hidden | context
         const uint64_t in = 2 * R + 2 * E;
-        const TensorInfo* t = find("joint_proj.weight", kTypeBF16, in, 3 * R);
+        const TensorInfo* t = f.find("joint_proj.weight");
+        const uint32_t jtype = (t && t->type == kDsparkTypeQ8_0) ? kDsparkTypeQ8_0 : kTypeBF16;
+        t = find("joint_proj.weight", jtype, in, 3 * R);
         f.payload(*t);
-        const uint16_t* w = (const uint16_t*) f.data(*t);
         std::vector<uint16_t> sp(3 * R * 2 * R), h(3 * R * E), c(3 * R * E);
-        for (uint64_t o = 0; o < 3 * R; ++o) {
-            std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
-            std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
-            std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
+        if (jtype == kTypeBF16) {
+            const uint16_t* w = (const uint16_t*) f.data(*t);
+            for (uint64_t o = 0; o < 3 * R; ++o) {
+                std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
+                std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
+                std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
+            }
+        } else {
+            split_joint_proj_q8_0_to_bf16(f.data(*t), R, E, sp, h, c);
         }
         const auto up = [&](const std::vector<uint16_t>& v, uint64_t n_in) {
             void* d = dmalloc(v.size() * 2, "the drafter");
@@ -1252,14 +1276,17 @@ void Inkling2::ds_load() {
     h_ds_row_ = (float*) hmalloc(E * 4, "pinned memory");
     h_ds_at_ = (long long*) hmalloc((2 * kDsRows + 1) * sizeof(long long), "pinned memory");
     if (ds_new_dspark_) {
-        // Pre-folded markov_w2.weight (BF16 [R, V_src]) + markov_w2.bias (F32 [V_src]): quantize directly to Q8_0.
+        // Pre-folded markov_w2.weight (BF16 or Q8_0 [R, V_src]) + markov_w2.bias (F32 [V_src]):
+        // BF16 quantizes to Q8_0; Q8_0 (ISTA-DASLab GSQ-RCO DSpark, #589) copies directly without re-quantizing.
         const TensorInfo* w2 = f.find("markov_w2.weight");
-        if (!w2 || w2->type != kTypeBF16 || w2->shape.size() != 2 || w2->shape[0] != R ||
-            (w2->shape[1] != V && w2->shape[1] != (uint64_t) n_unpadded_))
+        if (!w2 || (w2->type != kTypeBF16 && w2->type != kDsparkTypeQ8_0) || w2->shape.size() != 2 ||
+            w2->shape[0] != R || (w2->shape[1] != V && w2->shape[1] != (uint64_t) n_unpadded_))
             throw std::runtime_error(opt_.draft_model + ": markov_w2.weight is " + (w2 ? shape_of(*w2) : "missing"));
         const uint64_t v_src = w2->shape[1];
         f.payload(*w2);
-        const auto q8 = quant_bf16_to_q8_0((const uint16_t*) f.data(*w2), R, v_src, V);
+        const auto q8 = w2->type == kTypeBF16
+                            ? quant_bf16_to_q8_0((const uint16_t*) f.data(*w2), R, v_src, V)
+                            : copy_q8_0_padded(f.data(*w2), R, v_src, V);
         ck(cudaMemcpy(ds_fold_.p, q8.data(), q8.size(), cudaMemcpyHostToDevice), "the drafter");
         const TensorInfo* b2 = find("markov_w2.bias", kTypeF32, v_src, 1);
         f.payload(*b2);
@@ -1394,7 +1421,7 @@ void Inkling2::ds_commit2(int n) {
         const void* xq = reuse_q8 ? ds_yq_ : nullptr;
 #if defined(STRATA_GPU_METAL)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_),
+            MetalParallelScope par(*this,
                                           reuse_q8 && L.wk.scale == 1.0f && L.wv.scale == 1.0f);
             lin_pair(L.wk, L.wv, ds2_enc_, ds_k_, ds_v_, n, xq);
         }
@@ -1454,13 +1481,13 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
             }
         }
         if (!qkv_done) {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_),
+            MetalParallelScope par(*this,
                                           qkv_q && L.wq.scale == 1.0f && L.wk.scale == 1.0f && L.wv.scale == 1.0f);
             lin(L.wq, ds2_cv_, ds_q_, nb, qkv_xq);
             lin_pair(L.wk, L.wv, ds2_cv_, ds_k_, ds_v_, nb, qkv_xq);
         }
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+            MetalParallelScope par(*this);
             ds_rope(ds_q_, ds_heads_, nb, L.q_norm, ds_eps_, ds_theta_, p, nullptr, 0, nullptr, nullptr, st_);
             ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, L.keys, L.cap, ds_v_, L.vals, st_, L.tags);
         }
@@ -1504,7 +1531,7 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
         if (mlp_q) kernels::native_quantize_q8_1(ds2_cv_, ds_yq_, n_embd_ * nb, 1, st_);
 #if defined(STRATA_GPU_METAL)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_),
+            MetalParallelScope par(*this,
                                           mlp_q && L.gate.scale == 1.0f && L.up.scale == 1.0f);
             lin_pair(L.gate, L.up, ds2_cv_, ds_g_, ds_u_, nb, mlp_q ? ds_yq_ : nullptr);
         }
@@ -1527,7 +1554,7 @@ void Inkling2::ds_block2(int nb, bool from_gpu) {
         kernels::native_quantize_q8_1(ds_h_, ds_hq_, n_embd_ * nd, 1, st_);
 #if defined(STRATA_GPU_METAL)
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), ds2_sel_h_.scale == 1.0f);
+            MetalParallelScope par(*this, ds2_sel_h_.scale == 1.0f);
             ds_head_base(ds_screen(), ds_hq_, nd, ds_approx_, st_);
             lin(ds2_sel_h_, ds_h_, ds2_gate_, nd, is_q(ds2_sel_h_) ? ds_hq_ : nullptr);
         }
@@ -1574,14 +1601,18 @@ void Inkling2::guess_block(int32_t token) {
         void*& g = ds_graph_[nb];
         if (!g) {
             cudaGraph_t graph = nullptr;
+            hip_xn_f16_rows_ = 0;
+            quiesce_swaps_for_capture();
             ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
             try {
                 ds_block(nb);
             } catch (...) {
+                hip_xn_f16_rows_ = 0;
                 if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
                 cudaGetLastError();
                 throw;
             }
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             void* exec = instantiate(graph);
             cudaGraphDestroy(graph);
@@ -1589,7 +1620,7 @@ void Inkling2::guess_block(int32_t token) {
             g = exec;
             recorded_ = true;
         }
-        if (g) ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "the drafter");
+        if (g) launch_graph(g, "the drafter");
         else ds_block(nb);
     } else {
         ds_block(nb);
@@ -1613,14 +1644,18 @@ bool Inkling2::fuse_draft_after_window(const int32_t* w, int t) {
         void*& g = ds_fused_graph_[nb];
         if (!g) {
             cudaGraph_t graph = nullptr;
+            hip_xn_f16_rows_ = 0;
+            quiesce_swaps_for_capture();
             ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
             try {
                 ds_block(nb, true);
             } catch (...) {
+                hip_xn_f16_rows_ = 0;
                 if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
                 cudaGetLastError();
                 throw;
             }
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             void* exec = instantiate(graph);
             cudaGraphDestroy(graph);
@@ -1628,7 +1663,7 @@ bool Inkling2::fuse_draft_after_window(const int32_t* w, int t) {
             g = exec;
             recorded_ = true;
         }
-        if (g) ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "the drafter");
+        if (g) launch_graph(g, "the drafter");
         else ds_block(nb, true);
     } else {
         ds_block(nb, true);
@@ -1678,17 +1713,17 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
             if (kernels::native_mmvq_many_rows_fits((int) L.wq.type, m, n_embd_, nb)) {
                 kernels::native_mmvq_many_rows((int) L.wq.type, m, n_embd_, nb, st_);
             } else {
-                gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+                MetalParallelScope par(*this);
                 lin(L.wq, ds_y_, ds_q_, nb, ds_yq_);
                 lin_pair(L.wk, L.wv, ds_y_, ds_k_, ds_v_, nb, ds_yq_);
             }
         } else {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+            MetalParallelScope par(*this);
             lin(L.wq, ds_y_, ds_q_, nb, ds_yq_);
             lin_pair(L.wk, L.wv, ds_y_, ds_k_, ds_v_, nb, ds_yq_);
         }
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+            MetalParallelScope par(*this);
             ds_rope(ds_q_, ds_heads_, nb, L.q_norm, ds_eps_, ds_theta_, p, nullptr, 0, nullptr, nullptr, st_);
             ds_rope(ds_k_, n_kv_, nb, L.k_norm, ds_eps_, ds_theta_, p, L.keys, L.cap, ds_v_, L.vals, st_, L.tags);
         }
@@ -1697,7 +1732,7 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
         lin(L.wo, ds_att_, ds_y_, nb, ds_gq_);
         ink_add_norm_q8_rows(ds_x_, ds_y_, L.ffn_norm, ds_y_, ds_yq_, n_embd_, nb, ds_eps_, st_);
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+            MetalParallelScope par(*this);
             lin_pair(L.gate, L.up, ds_y_, ds_g_, ds_u_, nb, ds_yq_);
         }
         kernels::native_swiglu_quantize_q8_1(ds_g_, ds_u_, ds_gq_, ds_ff_, nb, st_);
@@ -1715,19 +1750,19 @@ void Inkling2::ds_block(int nb, bool from_gpu) {
         // ds_hq_ was already populated by the last layer's ink_add_norm_q8_rows
     }
     if (screen) {
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), ds_wh_.scale == 1.0f && ds_wf_.scale == 1.0f);
+        MetalParallelScope par(*this, ds_wh_.scale == 1.0f && ds_wf_.scale == 1.0f);
         ds_head_base(ds_screen(), ds_hq_, nd, ds_approx_, st_);
         lin(ds_wh_, ds_h_, ds_ctxh_, nd);
         lin(ds_wf_, ds_frc_, ds_ctxf_, 1);
     } else {
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_),
+        MetalParallelScope par(*this,
                                       output_.scale == 1.0f && ds_wh_.scale == 1.0f && ds_wf_.scale == 1.0f);
         lin(output_, ds_h_, ds_base_, nd, ds_hq_);
         lin(ds_wh_, ds_h_, ds_ctxh_, nd, ds_hq_);
         lin(ds_wf_, ds_frc_, ds_ctxf_, 1);
     }
 #else
-    static const bool ds_fuse = !std::getenv("STRATA_DS_FUSE") || std::getenv("STRATA_DS_FUSE")[0] != '0';
+    static const bool ds_fuse = env::env_flag_default("STRATA_DS_FUSE", true);
     const bool ds_fuse_ok = ds_fuse && !ds_.empty() && sum_threads(n_embd_) == 1024 && n_embd_ % 32 == 0;
     if (ds_fuse_ok) {
         kernels::native_add_rms_norm_q8_1(ds_x_, nullptr, ds_[0].attn_norm, ds_h_, ds_yq_, n_embd_, nb, ds_eps_,
@@ -2323,6 +2358,7 @@ bool Inkling2::control_ffn(const float* msg, const Ctrl& c, const Block& B, int 
             void* nq = xq_;
             ink_norm_many_q8_rows(&nx, &nw, &ny, &nq, 1, n_embd_, rows, rms_eps_, st_);
 #else
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, rows, rms_eps_,
                                               sum_threads(n_embd_), st_);
 #endif
@@ -2343,6 +2379,7 @@ bool Inkling2::control_ffn(const float* msg, const Ctrl& c, const Block& B, int 
             float* y[2] = {gain_, forget_};
             const int outs[2] = {n_embd_, n_embd_};
             gemv_set(w, x, y, outs, 2, rank_, rows, st_);
+            hip_xn_f16_rows_ = 0;
             ink_gate_norm_q8_rows(mixf_, msg, gain_, forget_, mixf_, fp(B.ffn_norm), xn_, xq_, n_embd_, rows, rms_eps_,
                                   st_);
             return true;
@@ -2378,6 +2415,7 @@ bool Inkling2::control_ffn_row(const float* msg, const Ctrl& c, const Block& B, 
         void* nq = xq;
         ink_norm_many_q8(&nx, &nw, &ny, &nq, 1, n_embd_, rms_eps_, st_);
 #else
+        hip_xn_f16_rows_ = 0;
         kernels::native_add_rms_norm_q8_1(mixf, nullptr, fp(B.ffn_norm), xn, xq, n_embd_, 1, rms_eps_,
                                           sum_threads(n_embd_), st_);
 #endif
@@ -2426,10 +2464,7 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // one launch of several types: 1..8 tokens on CUDA (HIP keeps its launches)
-    static const bool mixed_on = [] {
-        const char* v = std::getenv("STRATA_INK_PROJECT_MIXED");
-        return v == nullptr || v[0] != '0';
-    }();
+    static const bool mixed_on = env::env_flag_default("STRATA_INK_PROJECT_MIXED", true);
     const bool mixed = (n >= 1 && n <= 8) && mixed_on;
 #else
     constexpr bool mixed = false;
@@ -2461,7 +2496,7 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
     // when extras is requested), all running concurrently without barriers.
     if (n >= 1 && n <= 8) {
         if (!quantized) kernels::native_quantize_q8_1_many(xs, qs, nx, n_embd_ * n, st_);
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+        MetalParallelScope par(*this);
         bool done[5] = {};
         for (int i = 0; i < 5; ++i) {
             if (done[i]) continue;
@@ -2599,7 +2634,7 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
     const auto window_way = [&] {
         if (!quantized) kernels::native_quantize_q8_1_many(xs, qs, nx, n_embd_ * n, st_);
 #if defined(STRATA_GPU_METAL)
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+        MetalParallelScope par(*this);
 #endif
         bool done[5] = {};   // two products of one input a launch (lin_pair())
         for (int i = 0; i < 5; ++i) {
@@ -2996,8 +3031,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     // one launch for all of it, the same bits (step()'s rows: a launch a row; load_geometry() takes no other heads)
     if ((n == 1 || per_row) && head_dim_ <= 128 && n_rel_ <= 128) {
 #if defined(STRATA_GPU_METAL)
-        std::optional<gpu::metal::ParallelScope> par_qkv;
-        if (per_row && each > 1) par_qkv.emplace(static_cast<gpu::Stream>(st_));
+        std::optional<MetalParallelScope> par_qkv;
+        if (per_row && each > 1) par_qkv.emplace(*this);
 #endif
         for (int i = 0; i < each; ++i) {
             const Slot s = run_slot(il, i);
@@ -3426,6 +3461,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         float* const keep = mode == 1 ? bl_[il / blk_] : nullptr;
         float* mixed[1] = {mixf_};
         const bool ffn_normed = !looped;
+        if (ffn_normed) hip_xn_f16_rows_ = 0;
         ink_conv_mix(aoraw_, past_a(run_slot(il, 0)), fp(B.a_conv), ao_, r_, keep, 1.f, mode, taps_,
                      streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_,
                      ffn_normed ? fp(B.ffn_norm) : nullptr, ffn_normed ? xn_ : nullptr, rms_eps_, st_,
@@ -3435,6 +3471,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             const bool ffn_done = looped && control_ffn(msg[3], B.ctrl[3], B, 1);
             if (!ffn_done) {
                 if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+                hip_xn_f16_rows_ = 0;
                 kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                                   sum_threads(n_embd_), st_);
             }
@@ -3448,6 +3485,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         float* const keep = mode == 1 ? bl_[il / blk_] : nullptr;
         float* mixed[1] = {mixf_};
         const bool ffn_normed = !looped;
+        if (ffn_normed) hip_xn_f16_rows_ = 0;
         ink_conv_mix_rows(aoraw_, past_a(S), fp(B.a_conv), ao_, r_, keep, 1.f, mode, taps_,
                           streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_, n,
                           ffn_normed ? fp(B.ffn_norm) : nullptr, ffn_normed ? xn_ : nullptr, rms_eps_, st_,
@@ -3457,6 +3495,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             const bool ffn_done = looped && control_ffn(msg[3], B.ctrl[3], B, n);
             if (!ffn_done) {
                 if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+                hip_xn_f16_rows_ = 0;
                 kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                                   sum_threads(n_embd_), st_);
             }
@@ -3484,8 +3523,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
 #endif
 #if defined(STRATA_GPU_METAL)
         {
-            std::optional<gpu::metal::ParallelScope> par_conv;
-            if (per_row && each > 1) par_conv.emplace(static_cast<gpu::Stream>(st_));
+            std::optional<MetalParallelScope> par_conv;
+            if (per_row && each > 1) par_conv.emplace(*this);
             for (int i = 0; i < each; ++i) {
                 const size_t t = (size_t) i * n_embd_;
                 ink_conv_add(aoraw_ + t, past_a(run_slot(il, i)), fp(B.a_conv), ao_ + t, r_ + t, keep ? keep + t : nullptr,
@@ -3526,6 +3565,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     float* mixed[1] = {mixf_};
     const bool ffn_mix_q8 = n < kStageRows && !looped && sum_threads(n_embd_) == 1024;
     if (ffn_mix_q8) {   // the mix, add_rms_norm_q8_1's norm and quantization
+        hip_xn_f16_rows_ = 0;
         ink_mix_norm(streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_, n, fp(B.ffn_norm), xn_,
                      rms_eps_, st_, xq_, true);
     } else {
@@ -3535,6 +3575,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         const bool ffn_done = looped && n < kStageRows && control_ffn(msg[3], B.ctrl[3], B, n);
         if (!ffn_done) {
             if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                               sum_threads(n_embd_), st_);
         }
@@ -3573,7 +3614,7 @@ void Inkling2::tail_rows(int il, int n) {
             if (rows_of_) {
                 flush_pending_convs();
                 ink_moe_sum_rows(d_, d_wts_, moe_left_scale_, d_ids_, n_used_, fo_, n_embd_, n, st_);
-                gpu::metal::ParallelScope par_fconv(static_cast<gpu::Stream>(st_));
+                MetalParallelScope par_fconv(*this);
                 for (int i = 0; i < n; ++i) {
                     const size_t t = (size_t) i * n_embd_;
                     ink_conv_add(fo_ + t, past_f(run_slot(il, i)), fp(blocks_[(size_t) il].f_conv), fc_ + t, r_ + t,
@@ -3600,7 +3641,7 @@ void Inkling2::tail_rows(int il, int n) {
                 return;
             }
             if (pending_aconv_.x || pending_fconv_.x) {
-                gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_));
+                MetalParallelScope par(*this);
                 flush_pending_convs();
                 ink_moe_conv_add_rows(d_, d_wts_, moe_left_scale_, d_ids_, n_used_, fo_, past_f(S),
                                       fp(blocks_[(size_t) il].f_conv), fc_, r_, 1.f, n_embd_, taps_, n, st_,
@@ -3692,8 +3733,8 @@ void Inkling2::tail_rows(int il, int n) {
         }
 #endif
 #if defined(STRATA_GPU_METAL)
-        std::optional<gpu::metal::ParallelScope> par_tconv;
-        if (rows_of_ && n > 1) par_tconv.emplace(static_cast<gpu::Stream>(st_));
+        std::optional<MetalParallelScope> par_tconv;
+        if (rows_of_ && n > 1) par_tconv.emplace(*this);
 #endif
         for (int i = 0; i < (rows_of_ ? n : 1); ++i) {
             const size_t t = (size_t) i * n_embd_;
@@ -3716,8 +3757,8 @@ void Inkling2::tail_rows(int il, int n) {
 
 int Inkling2::swap_half() const {
     static const int half = [] {
-        const char* v = std::getenv("STRATA_SWAP_HALF");
-        if (!v || !v[0]) return 32;
+        const char* v = env::env_nonempty_str("STRATA_SWAP_HALF");
+        if (!v) return 32;
         const int n = std::atoi(v);
         if (n < 1 || n > 65536) {
             std::fprintf(stderr, "strata-poly: STRATA_SWAP_HALF=%s is not 1 to 65536 tokens: the default, 32\n", v);
@@ -3886,7 +3927,7 @@ void Inkling2::output_rows(int first, int rows, float* h) {
 const void* Inkling2::output_rows_q8(int first, int rows, float* h, void* xq_out) {
 #if defined(STRATA_GPU_METAL)
     static const bool fused_out = [] {
-        const char* v = std::getenv("STRATA_METAL_FUSED_OUT_HEAD");
+        const char* v = env::env_str("STRATA_METAL_FUSED_OUT_HEAD");
         return !(v && std::strcmp(v, "0") == 0);
     }();
     if (fused_out && opt_.metal_optimize && rows == 1 && xq_out && (n_embd_ % 32) == 0 && n_embd_ <= 4096 &&
@@ -4023,6 +4064,7 @@ void Inkling2::moe_shared(const Layer&, int, int n) {
 // ring row, its rows).  A position before the sequence's start has no run.
 template <class F>
 void Inkling2::window_runs(int64_t pos, F&& f) const {
+    if (ring_ <= 0 || keep_ <= 0) return;
     for (int64_t p = std::max<int64_t>(0, pos - keep_); p < pos;) {
         const int64_t at = p % ring_, m = std::min<int64_t>(pos - p, ring_ - at);
         f((size_t) (p - (pos - keep_)), (size_t) at, (size_t) m);
@@ -4077,6 +4119,20 @@ void Inkling2::save_layer(int il, int64_t pos, uint8_t* dst) { save_slots(il, -1
 // read()'s groups take a slot of the layer at a time: the run under way's
 void Inkling2::save_run(int il, int64_t pos, uint8_t* dst) { save_slots(il, pass_of(il), pos, dst); }
 
+void Inkling2::save_slot_swa(const Slot& s, int64_t pos, uint8_t* dst) {
+    const size_t row = kv_row();
+    for (const uint16_t* cache : {s.keys, s.vals}) {
+        std::memset(dst, 0, (size_t) keep_ * row);   // the places of positions before the start
+        if (cache)
+            window_runs(pos, [&](size_t place, size_t at, size_t m) {
+                ck(cudaMemcpyAsync(dst + place * row, (const uint8_t*) cache + at * row, m * row,
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "save state");
+            });
+        dst += (size_t) keep_ * row;
+    }
+}
+
 // A layer's slots (pass < 0), or its slot of that pass: each one's convolution inputs at their place in the state,
 // and a window slot's rows behind the state, after the window slots before it.
 void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
@@ -4089,36 +4145,44 @@ void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
             ck(cudaMemcpyAsync(dst + (size_t) (s.past - state_) * sizeof(float), s.past,
                                past_floats() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "save state");
-            if (swa) {
-                uint8_t* out = dst + state_n_ * sizeof(float) + rings * whole;
-                for (const uint16_t* cache : {s.keys, s.vals}) {
-                    std::memset(out, 0, (size_t) keep_ * row);   // the places of positions before the start
-                    window_runs(pos, [&](size_t place, size_t at, size_t m) {
-                        ck(cudaMemcpyAsync(out + place * row, (const uint8_t*) cache + at * row, m * row,
-                                           cudaMemcpyDeviceToHost, cs(st_)),
-                           "save state");
-                    });
-                    out += (size_t) keep_ * row;
-                }
-            }
+            if (swa) save_slot_swa(s, pos, dst + state_n_ * sizeof(float) + rings * whole);
         }
         rings += swa ? 1 : 0;
     }
 }
 
+void Inkling2::save_extra_only(uint8_t* dst) {
+    if (!dst || extra_bytes() == 0) return;
+    const size_t whole = 2 * (size_t) keep_ * kv_row();
+    for (const Slot& s : slots_) {
+        if (!blocks_[(size_t) s.il].swa) continue;
+        save_slot_swa(s, pos_, dst);
+        dst += whole;
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+bool Inkling2::burst_needs_extra(int t) const {
+    if (extra_bytes() == 0 || t <= 0) return false;
+    if (basinkv_on()) return true;
+    return swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
 void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
     const size_t row = kv_row();
+    bool copied = false;
     for (const Slot& s : slots_) {
         if (!blocks_[(size_t) s.il].swa) continue;
         for (uint16_t* cache : {s.keys, s.vals}) {
             if (cache)
                 window_runs(pos, [&](size_t place, size_t at, size_t m) {
-                    ck(cudaMemcpy((uint8_t*) cache + at * row, src + place * row, m * row, cudaMemcpyHostToDevice),
-                       "load state");
+                    h2d((uint8_t*) cache + at * row, src + place * row, m * row);
+                    copied = true;
                 });
             src += (size_t) keep_ * row;
         }
     }
+    if (copied) sync_st("load state");
     if (BasinKvPool* pool = basinkv_cur()) pool->truncate_all((int32_t) pos, st_);
 }
 

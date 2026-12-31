@@ -22,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace strata::poly;
@@ -837,6 +838,234 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
         cudaFree(d_at);
     }
 
+#if defined(STRATA_POLY_HAS_KV_COW)
+    // ---- 4A-2. 2-Segment KV CoW q4_qsa_score_v2 & q4_qsa_score parity (0-ULP vs single-seg v2 + scalar parity) ----
+    {
+        auto f32_bits = [](float x) {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, sizeof(u));
+            return u;
+        };
+        const uint32_t neg_inf_bits = f32_bits(-std::numeric_limits<float>::infinity());
+        const uint32_t pad_bits = f32_bits(777.0f);
+
+        struct CowScoreV2Case {
+            int mode;
+            int rows;
+            int max_blocks;
+            int score_stride;
+            int64_t pos;
+            int pfx_blocks;
+            bool null_sfx;
+            bool use_at;
+        };
+        std::vector<CowScoreV2Case> cases;
+        // Boundary & unaligned pfx_blocks across rg (rows=1,4,8,15), BF16 TC (rows=64,129), 3xTF32 TC (rows=64).
+        for (int pb : {1, 7, 63, 64, 65, 116}) {
+            cases.push_back({1, 1, 200, 216, 680, pb, false, pb == 63});
+            cases.push_back({1, 4, 200, 216, 680, pb, false, pb == 64});
+            cases.push_back({1, 8, 200, 216, 680, pb, false, false});
+            cases.push_back({1, 15, 200, 216, 680, pb, false, false});
+            cases.push_back({1, 64, 200, 216, 520, pb, false, false});
+            cases.push_back({1, 129, 200, 216, 260, pb, false, false});
+            cases.push_back({2, 64, 200, 216, 520, pb, false, false});
+        }
+        // Pure-prefix CoW: pfx_blocks == max_blocks with idx_pool == nullptr across all 3 score_v2 paths.
+        for (auto [mode, rows, pos] : std::vector<std::tuple<int, int, int64_t>>{
+                 {1, 1, 400}, {1, 4, 400}, {1, 8, 400}, {1, 15, 400},
+                 {1, 64, 200}, {1, 129, 100}, {2, 64, 200}}) {
+            cases.push_back({mode, rows, 116, 128, pos, 116, true, rows == 4});
+        }
+
+        long long* d_at = d_alloc<long long>(2);
+        for (const auto& tc : cases) {
+            const int64_t nv_max = (tc.pos + tc.rows) / idx_block;
+            auto h_pool = make_randn((size_t) tc.max_blocks * idx_dim, rng, 0.7f);
+            for (int b = 0; b < tc.max_blocks; ++b) {
+                if (b >= nv_max) {
+                    for (int d = 0; d < idx_dim; ++d)
+                        h_pool[(size_t) b * idx_dim + d] = std::numeric_limits<float>::quiet_NaN();
+                }
+            }
+            const size_t pfx_f = (size_t) tc.pfx_blocks * idx_dim;
+            std::vector<float> h_pfx(h_pool.begin(), h_pool.begin() + (ptrdiff_t) pfx_f);
+            std::vector<float> h_sfx(h_pool.begin() + (ptrdiff_t) pfx_f, h_pool.end());
+
+            const auto h_iq = make_randn((size_t) tc.rows * idx_heads * idx_dim, rng, 0.7f);
+            const std::vector<float> sentinel((size_t) tc.rows * tc.score_stride, 777.0f);
+
+            float* d_pool_full = d_upload(h_pool);
+            float* d_pfx = d_upload(h_pfx);
+            float* d_sfx = tc.null_sfx ? nullptr : d_upload(h_sfx);
+            float* d_iq = d_upload(h_iq);
+            float* d_sc_single = d_upload(sentinel);
+            float* d_sc_2seg_v2 = d_upload(sentinel);
+            float* d_sc_2seg_pub = d_upload(sentinel);
+            float* d_sc_scalar = d_upload(sentinel);
+
+            const long long at_v[2] = {(long long) tc.pos, 0};
+            ck(cudaMemcpyAsync(d_at, at_v, sizeof(at_v), cudaMemcpyHostToDevice, st), "at cow sc");
+            const long long* at_p = tc.use_at ? d_at : nullptr;
+            const int64_t call_pos = tc.use_at ? 0 : tc.pos;
+
+            QsaKv2Seg pfx{};
+            pfx.idx_pool = d_pfx;
+            pfx.pfx_blocks = tc.pfx_blocks;
+
+            q4_qsa_select_v2_override(tc.mode);
+            if (!q4_qsa_score_v2(d_iq, d_pool_full, d_sc_single, tc.score_stride, tc.max_blocks,
+                                 idx_heads, idx_dim, idx_block, call_pos, tc.rows, st, at_p, nullptr)) {
+                fail("2-seg test: single-seg q4_qsa_score_v2 returned false");
+            }
+            if (!q4_qsa_score_v2(d_iq, d_sfx, d_sc_2seg_v2, tc.score_stride, tc.max_blocks,
+                                 idx_heads, idx_dim, idx_block, call_pos, tc.rows, st, at_p, &pfx)) {
+                fail("2-seg test: two-seg q4_qsa_score_v2 returned false");
+            }
+            q4_qsa_score(d_iq, d_sfx, d_sc_2seg_pub, tc.score_stride, tc.max_blocks,
+                         idx_heads, idx_dim, idx_block, call_pos, tc.rows, st, at_p, &pfx);
+
+            // Scalar 2-seg fallback ground truth (q4_qsa_score_kernel<true>).
+            q4_qsa_select_v2_override(0);
+            q4_qsa_score(d_iq, d_sfx, d_sc_scalar, tc.score_stride, tc.max_blocks,
+                         idx_heads, idx_dim, idx_block, call_pos, tc.rows, st, at_p, &pfx);
+            ck(cudaStreamSynchronize(st), "sync cow score_v2");
+
+            const auto hs = d_download(d_sc_single, sentinel.size());
+            const auto h2 = d_download(d_sc_2seg_v2, sentinel.size());
+            const auto hp = d_download(d_sc_2seg_pub, sentinel.size());
+            const auto hk = d_download(d_sc_scalar, sentinel.size());
+
+            float max_err_scalar = 0.0f;
+            for (int r = 0; r < tc.rows; ++r) {
+                const int64_t nv = (tc.pos + r + 1) / idx_block;
+                for (int b = 0; b < tc.score_stride; ++b) {
+                    const size_t idx = (size_t) r * tc.score_stride + (size_t) b;
+                    if (b >= tc.max_blocks) {
+                        if (f32_bits(h2[idx]) != pad_bits || f32_bits(hp[idx]) != pad_bits) {
+                            std::fprintf(stderr, "FAIL score_v2 2seg pad mode=%d rows=%d pb=%d r=%d b=%d\n",
+                                         tc.mode, tc.rows, tc.pfx_blocks, r, b);
+                            std::exit(1);
+                        }
+                        continue;
+                    }
+                    if (f32_bits(h2[idx]) != f32_bits(hs[idx]) || f32_bits(hp[idx]) != f32_bits(hs[idx])) {
+                        std::fprintf(stderr,
+                                     "FAIL score_v2 2seg 0-ULP mismatch mode=%d rows=%d pb=%d null=%d r=%d b=%d: "
+                                     "single=%.8g (0x%08x) 2seg=%.8g (0x%08x) pub=%.8g (0x%08x)\n",
+                                     tc.mode, tc.rows, tc.pfx_blocks, (int) tc.null_sfx, r, b,
+                                     hs[idx], f32_bits(hs[idx]), h2[idx], f32_bits(h2[idx]),
+                                     hp[idx], f32_bits(hp[idx]));
+                        std::exit(1);
+                    }
+                    if (b >= nv) {
+                        if (f32_bits(h2[idx]) != neg_inf_bits) {
+                            std::fprintf(stderr, "FAIL score_v2 2seg -INF mode=%d rows=%d pb=%d r=%d b=%d: got=%g\n",
+                                         tc.mode, tc.rows, tc.pfx_blocks, r, b, h2[idx]);
+                            std::exit(1);
+                        }
+                    } else {
+                        if (!std::isfinite(h2[idx])) {
+                            std::fprintf(stderr, "FAIL score_v2 2seg nonfinite mode=%d rows=%d pb=%d r=%d b=%d\n",
+                                         tc.mode, tc.rows, tc.pfx_blocks, r, b);
+                            std::exit(1);
+                        }
+                        max_err_scalar = std::max(max_err_scalar, std::fabs(h2[idx] - hk[idx]));
+                    }
+                }
+            }
+            const float tol_scalar = (tc.rows <= 16) ? 1e-5f : (tc.mode == 2 ? 2e-4f : 5e-2f);
+            if (max_err_scalar > tol_scalar) {
+                std::fprintf(stderr, "FAIL score_v2 2seg vs scalar mode=%d rows=%d pb=%d: max_err=%.6g tol=%.6g\n",
+                             tc.mode, tc.rows, tc.pfx_blocks, max_err_scalar, tol_scalar);
+                std::exit(1);
+            }
+
+            cudaFree(d_pool_full);
+            cudaFree(d_pfx);
+            if (d_sfx) cudaFree(d_sfx);
+            cudaFree(d_iq);
+            cudaFree(d_sc_single);
+            cudaFree(d_sc_2seg_v2);
+            cudaFree(d_sc_2seg_pub);
+            cudaFree(d_sc_scalar);
+        }
+
+        // Fail-closed / fallback guards for 2-seg q4_qsa_score_v2:
+        //  (1) pfx_blocks > 0 with pfx->idx_pool == nullptr -> returns false
+        //  (2) misaligned pfx->idx_pool -> returns false
+        //  (3) idx_pool == nullptr with max_blocks > pfx_blocks -> returns false
+        //  (4) unsupported idx_dim == 64 with 2-seg -> q4_qsa_score falls back to q4_qsa_score_kernel<true> (never single-seg!)
+        {
+            q4_qsa_select_v2_override(1);
+            const auto h_iq = make_randn((size_t) 32 * idx_heads * idx_dim, rng, 0.7f);
+            const auto h_pool = make_randn((size_t) 64 * idx_dim, rng, 0.7f);
+            float* d_iq = d_upload(h_iq);
+            float* d_pool = d_upload(h_pool);
+            float* d_sc = d_alloc<float>((size_t) 32 * 64);
+
+            QsaKv2Seg bad_null{};
+            bad_null.idx_pool = nullptr;
+            bad_null.pfx_blocks = 16;
+            if (q4_qsa_score_v2(d_iq, d_pool, d_sc, 64, 64, idx_heads, idx_dim, idx_block, 128, 32, st, nullptr,
+                                &bad_null)) {
+                fail("q4_qsa_score_v2 accepted pfx_blocks > 0 with null pfx->idx_pool");
+            }
+            QsaKv2Seg bad_align{};
+            bad_align.idx_pool = d_pool + 1;   // 4B-aligned, non-16B
+            bad_align.pfx_blocks = 16;
+            if (q4_qsa_score_v2(d_iq, d_pool, d_sc, 64, 64, idx_heads, idx_dim, idx_block, 128, 32, st, nullptr,
+                                &bad_align)) {
+                fail("q4_qsa_score_v2 accepted misaligned pfx->idx_pool");
+            }
+            QsaKv2Seg good_pfx{};
+            good_pfx.idx_pool = d_pool;
+            good_pfx.pfx_blocks = 16;
+            if (q4_qsa_score_v2(d_iq, nullptr, d_sc, 64, 64, idx_heads, idx_dim, idx_block, 128, 32, st, nullptr,
+                                &good_pfx)) {
+                fail("q4_qsa_score_v2 accepted null idx_pool when max_blocks > pfx_blocks");
+            }
+
+            // idx_dim=64 fallback: q4_qsa_score(v2_on) must route to 2-seg scalar kernel (NOT single-seg!), matching v2_off bit-exact.
+            constexpr int d64 = 64, mb64 = 48, pb64 = 20, r64 = 20;
+            const auto h_iq64 = make_randn((size_t) r64 * idx_heads * d64, rng, 0.7f);
+            const auto h_p64 = make_randn((size_t) mb64 * d64, rng, 0.7f);
+            std::vector<float> h_pfx64(h_p64.begin(), h_p64.begin() + (ptrdiff_t) pb64 * d64);
+            std::vector<float> h_sfx64(h_p64.begin() + (ptrdiff_t) pb64 * d64, h_p64.end());
+            float* d_iq64 = d_upload(h_iq64);
+            float* d_pfx64 = d_upload(h_pfx64);
+            float* d_sfx64 = d_upload(h_sfx64);
+            float* d_sc_on = d_alloc<float>((size_t) r64 * mb64);
+            float* d_sc_off = d_alloc<float>((size_t) r64 * mb64);
+            QsaKv2Seg pfx64{};
+            pfx64.idx_pool = d_pfx64;
+            pfx64.pfx_blocks = pb64;
+            q4_qsa_select_v2_override(1);
+            q4_qsa_score(d_iq64, d_sfx64, d_sc_on, mb64, mb64, idx_heads, d64, idx_block, 120, r64, st, nullptr,
+                         &pfx64);
+            q4_qsa_select_v2_override(0);
+            q4_qsa_score(d_iq64, d_sfx64, d_sc_off, mb64, mb64, idx_heads, d64, idx_block, 120, r64, st, nullptr,
+                         &pfx64);
+            ck(cudaStreamSynchronize(st), "sync 2seg d64 fallback");
+            const auto g_on = d_download(d_sc_on, (size_t) r64 * mb64);
+            const auto g_off = d_download(d_sc_off, (size_t) r64 * mb64);
+            if (std::memcmp(g_on.data(), g_off.data(), g_on.size() * sizeof(float)) != 0) {
+                fail("q4_qsa_score 2-seg fallback (idx_dim=64) diverged from q4_qsa_score_kernel<true>");
+            }
+            cudaFree(d_iq);
+            cudaFree(d_pool);
+            cudaFree(d_sc);
+            cudaFree(d_iq64);
+            cudaFree(d_pfx64);
+            cudaFree(d_sfx64);
+            cudaFree(d_sc_on);
+            cudaFree(d_sc_off);
+        }
+        q4_qsa_select_v2_override(-1);
+        cudaFree(d_at);
+        std::printf("[PASS] test_qsa_select_v2_2seg_cow (0-ULP rg/BF16/3xTF32 across pb={1,7,63,64,65,116,pure-pfx null}, guards)\n");
+    }
+#endif
+
     // ---- 4B. Top-K: exact bitwise equality of (sel_count, sel_ids) across ALL regimes ----
     {
         struct TopKCase {
@@ -951,6 +1180,275 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] test_qsa_select_v2 (rg bitwise + BF16/3xTF32 TC scores + partitioned/cluster/reg/wide top-k bitwise + ties + NaN)\n");
 }
 
+// ============================================================================
+// Test 5: Batched RO GDN + PLE Verify & Partial Commit + Batch DF2 Tap Gather
+// ============================================================================
+void test_batch_ro_gdn_ple_taps(std::mt19937& rng, cudaStream_t st) {
+    constexpr int s_dim = 128;
+    constexpr int k_heads = 4;
+    constexpr int v_heads = 8;
+    constexpr int conv_dim = (2 * k_heads + v_heads) * s_dim;
+    constexpr int d_inner = v_heads * s_dim;
+    constexpr int n_segs = 4;
+    constexpr int m_per = 4;
+    constexpr int total_rows = n_segs * m_per;
+    const int kept_arr[n_segs] = {0, 1, 2, 4};
+
+    // --- 5a. GDN RO verify + partial commit vs in-place ground truth ---
+    {
+        auto h_qkv_gate = make_randn((size_t) total_rows * (conv_dim + d_inner), rng, 0.35f);
+        auto h_beta_alpha = make_randn((size_t) total_rows * (2 * v_heads), rng, 0.5f);
+        auto h_conv_w = make_randn((size_t) conv_dim * 4, rng, 0.25f);
+        auto h_dt = make_randn(v_heads, rng, 0.3f);
+        auto h_a = make_randn(v_heads, rng, 0.2f);
+        for (float& x : h_a) x = -std::fabs(x) - 0.1f;
+        auto h_onorm = make_randn(s_dim, rng, 0.2f);
+        for (float& x : h_onorm) x += 1.0f;
+
+        const size_t past_f = (size_t) 3 * conv_dim;
+        const size_t st_f = (size_t) v_heads * s_dim * s_dim;
+        const size_t seq_f = past_f + st_f;
+
+        std::vector<std::vector<float>> init_past(n_segs), init_state(n_segs);
+        for (int s = 0; s < n_segs; ++s) {
+            init_past[(size_t) s] = make_randn(past_f, rng, 0.3f);
+            init_state[(size_t) s] = make_randn(st_f, rng, 0.2f);
+        }
+
+        float* d_qg = d_upload(h_qkv_gate);
+        float* d_ba = d_upload(h_beta_alpha);
+        float* d_cw = d_upload(h_conv_w);
+        float* d_dt = d_upload(h_dt);
+        float* d_a = d_upload(h_a);
+        float* d_on = d_upload(h_onorm);
+
+        float* d_ro_raw = d_alloc<float>((size_t) total_rows * conv_dim);
+        float* d_ro_qkv = d_alloc<float>((size_t) total_rows * conv_dim);
+        float* d_ro_alpha = d_alloc<float>((size_t) total_rows * v_heads);
+        float* d_ro_beta = d_alloc<float>((size_t) total_rows * v_heads);
+        float* d_ro_out = d_alloc<float>((size_t) total_rows * d_inner);
+
+        float* d_ref_qkv = d_alloc<float>((size_t) total_rows * conv_dim);
+        float* d_ref_alpha = d_alloc<float>((size_t) total_rows * v_heads);
+        float* d_ref_beta = d_alloc<float>((size_t) total_rows * v_heads);
+        float* d_ref_out = d_alloc<float>((size_t) total_rows * d_inner);
+
+        float* d_seq_mem = d_alloc<float>((size_t) n_segs * seq_f);
+        std::vector<float*> ref_past(n_segs), ref_state(n_segs);
+        std::vector<float*> ref_keep_past(n_segs), ref_keep_state(n_segs);
+        Q4GdnSegs ro_segs{}, ref_segs{};
+        ro_segs.n_segs = ref_segs.n_segs = n_segs;
+        for (int s = 0; s < n_segs; ++s) {
+            float* sbase = d_seq_mem + (size_t) s * seq_f;
+            ck(cudaMemcpyAsync(sbase, init_past[(size_t) s].data(), past_f * sizeof(float), cudaMemcpyHostToDevice, st),
+               "cp ro past");
+            ck(cudaMemcpyAsync(sbase + past_f, init_state[(size_t) s].data(), st_f * sizeof(float),
+                               cudaMemcpyHostToDevice, st),
+               "cp ro state");
+            ref_past[(size_t) s] = d_upload(init_past[(size_t) s]);
+            ref_state[(size_t) s] = d_upload(init_state[(size_t) s]);
+            ref_keep_past[(size_t) s] = d_upload(init_past[(size_t) s]);
+            ref_keep_state[(size_t) s] = d_upload(init_state[(size_t) s]);
+            ro_segs.first[s] = ref_segs.first[s] = s * m_per;
+            ro_segs.rows[s] = ref_segs.rows[s] = m_per;
+            ro_segs.past[s] = sbase;
+            ro_segs.state[s] = sbase + past_f;
+            ref_segs.past[s] = ref_past[(size_t) s];
+            ref_segs.state[s] = ref_state[(size_t) s];
+        }
+
+        // 1. RO verify must match full in-place decode outputs AND leave d_seq_mem UNMODIFIED!
+        q4_gdn_decode_fused_seqs_ro(d_qg, d_ba, d_cw, ro_segs, d_ro_raw, d_ro_qkv, d_ro_alpha, d_ro_beta,
+                                    d_dt, d_a, d_on, d_ro_out, nullptr, s_dim, v_heads, k_heads, total_rows, 1e-6f, st);
+        q4_gdn_decode_fused_seqs(d_qg, d_ba, d_cw, ref_segs, d_ref_qkv, d_ref_alpha, d_ref_beta,
+                                 d_dt, d_a, d_on, d_ref_out, nullptr, s_dim, v_heads, k_heads, total_rows, 1e-6f, st);
+        ck(cudaStreamSynchronize(st), "sync gdn ro vs ref");
+
+        const auto h_ro_out = d_download(d_ro_out, (size_t) total_rows * d_inner);
+        const auto h_ref_out = d_download(d_ref_out, (size_t) total_rows * d_inner);
+        for (size_t i = 0; i < h_ro_out.size(); ++i) {
+            if (std::fabs(h_ro_out[i] - h_ref_out[i]) > 1e-5f) {
+                std::fprintf(stderr, "FAIL gdn_ro output mismatch at %zu: ro=%g ref=%g\n", i, h_ro_out[i], h_ref_out[i]);
+                std::exit(1);
+            }
+        }
+        for (int s = 0; s < n_segs; ++s) {
+            const auto hp = d_download(d_seq_mem + (size_t) s * seq_f, past_f);
+            const auto hs = d_download(d_seq_mem + (size_t) s * seq_f + past_f, st_f);
+            if (hp != init_past[(size_t) s] || hs != init_state[(size_t) s]) {
+                std::fprintf(stderr, "FAIL gdn_ro mutated state on seg %d before commit!\n", s);
+                std::exit(1);
+            }
+        }
+
+        // 2. Partial commit kept={0, 1, 2, 4} via q4_gdn_commit_segs_all_layers must match in-place kept[s] rows!
+        Q4BatchGdnRoLayer layer{};
+        layer.past_off = 0;
+        layer.state_off = past_f;
+        layer.raw_qkv = d_ro_raw;
+        layer.qkv = d_ro_qkv;
+        layer.alpha = d_ro_alpha;
+        layer.beta = d_ro_beta;
+        Q4BatchGdnRoLayer* d_layers = d_alloc<Q4BatchGdnRoLayer>(1);
+        ck(cudaMemcpyAsync(d_layers, &layer, sizeof(layer), cudaMemcpyHostToDevice, st), "cp gdn ro layer");
+
+        Q4BatchCommitSegs csegs{};
+        csegs.n_segs = n_segs;
+        for (int s = 0; s < n_segs; ++s) {
+            csegs.first[s] = s * m_per;
+            csegs.keep[s] = kept_arr[s];
+            csegs.state_base[s] = d_seq_mem + (size_t) s * seq_f;
+        }
+        q4_gdn_commit_segs_all_layers(d_layers, 1, csegs, s_dim, v_heads, k_heads, st);
+
+        // Reference: run in-place on exactly kept[s] rows for s with kept[s] > 0
+        Q4GdnSegs ksegs{};
+        for (int s = 0; s < n_segs; ++s) {
+            if (kept_arr[s] <= 0) continue;
+            const int k = ksegs.n_segs++;
+            ksegs.first[k] = s * m_per;
+            ksegs.rows[k] = kept_arr[s];
+            ksegs.past[k] = ref_keep_past[(size_t) s];
+            ksegs.state[k] = ref_keep_state[(size_t) s];
+        }
+        q4_gdn_decode_fused_seqs(d_qg, d_ba, d_cw, ksegs, d_ref_qkv, d_ref_alpha, d_ref_beta,
+                                 d_dt, d_a, d_on, d_ref_out, nullptr, s_dim, v_heads, k_heads, total_rows, 1e-6f, st);
+        ck(cudaStreamSynchronize(st), "sync gdn commit");
+
+        for (int s = 0; s < n_segs; ++s) {
+            const auto got_p = d_download(d_seq_mem + (size_t) s * seq_f, past_f);
+            const auto got_s = d_download(d_seq_mem + (size_t) s * seq_f + past_f, st_f);
+            const auto exp_p = d_download(ref_keep_past[(size_t) s], past_f);
+            const auto exp_s = d_download(ref_keep_state[(size_t) s], st_f);
+            for (size_t i = 0; i < past_f; ++i) {
+                if (std::fabs(got_p[i] - exp_p[i]) > 1e-6f) {
+                    std::fprintf(stderr, "FAIL gdn_commit past seg=%d kept=%d i=%zu: got=%g exp=%g\n",
+                                 s, kept_arr[s], i, got_p[i], exp_p[i]);
+                    std::exit(1);
+                }
+            }
+            for (size_t i = 0; i < st_f; ++i) {
+                if (std::fabs(got_s[i] - exp_s[i]) > 1e-5f) {
+                    std::fprintf(stderr, "FAIL gdn_commit state seg=%d kept=%d i=%zu: got=%g exp=%g\n",
+                                 s, kept_arr[s], i, got_s[i], exp_s[i]);
+                    std::exit(1);
+                }
+            }
+        }
+        cudaFree(d_seq_mem);
+        cudaFree(d_layers);
+        for (int s = 0; s < n_segs; ++s) {
+            cudaFree(ref_past[(size_t) s]);
+            cudaFree(ref_state[(size_t) s]);
+            cudaFree(ref_keep_past[(size_t) s]);
+            cudaFree(ref_keep_state[(size_t) s]);
+        }
+        cudaFree(d_qg); cudaFree(d_ba); cudaFree(d_cw); cudaFree(d_dt); cudaFree(d_a); cudaFree(d_on);
+        cudaFree(d_ro_raw); cudaFree(d_ro_qkv); cudaFree(d_ro_alpha); cudaFree(d_ro_beta); cudaFree(d_ro_out);
+        cudaFree(d_ref_qkv); cudaFree(d_ref_alpha); cudaFree(d_ref_beta); cudaFree(d_ref_out);
+    }
+
+    // --- 5b. PLE RO verify + partial commit vs in-place ground truth ---
+    {
+        constexpr int hc_dim = 512;
+        constexpr int ple_k = 3;
+        constexpr int ple_dil = 2;
+        constexpr int hlen = (ple_k - 1) * ple_dil;
+        auto h_ple_in = make_randn((size_t) total_rows * hc_dim, rng, 0.4f);
+        auto h_ple_gate = make_randn((size_t) total_rows * hc_dim, rng, 0.4f);
+        auto h_r_init = make_randn((size_t) total_rows * hc_dim, rng, 0.4f);
+        auto h_w = make_randn((size_t) ple_k * hc_dim, rng, 0.3f);
+        auto h_hist_init = make_randn((size_t) n_segs * hlen * hc_dim, rng, 0.3f);
+
+        float* d_in = d_upload(h_ple_in);
+        float* d_gate = d_upload(h_ple_gate);
+        float* d_ro_in = d_alloc<float>((size_t) total_rows * hc_dim);
+        float* d_r_ro = d_upload(h_r_init);
+        float* d_r_ref = d_upload(h_r_init);
+        float* d_w = d_upload(h_w);
+        float* d_hist_ro = d_upload(h_hist_init);
+        float* d_hist_ref = d_upload(h_hist_init);
+        float* d_hist_keep = d_upload(h_hist_init);
+
+        SeqStates ro_s{}, ref_s{}, keep_s{};
+        ro_s.n = ref_s.n = n_segs;
+        Q4BatchCommitSegs csegs{};
+        csegs.n_segs = n_segs;
+        for (int s = 0; s < n_segs; ++s) {
+            ro_s.first[s] = ref_s.first[s] = s * m_per;
+            ro_s.rows[s] = ref_s.rows[s] = m_per;
+            ro_s.state[s] = d_hist_ro + (size_t) s * hlen * hc_dim;
+            ref_s.state[s] = d_hist_ref + (size_t) s * hlen * hc_dim;
+            csegs.first[s] = s * m_per;
+            csegs.keep[s] = kept_arr[s];
+            csegs.state_base[s] = d_hist_ro + (size_t) s * hlen * hc_dim;
+            if (kept_arr[s] > 0) {
+                const int k = keep_s.n++;
+                keep_s.first[k] = s * m_per;
+                keep_s.rows[k] = kept_arr[s];
+                keep_s.state[k] = d_hist_keep + (size_t) s * hlen * hc_dim;
+            }
+        }
+        q4_ple_conv_res_segs_ro(d_in, d_gate, d_w, ro_s, d_ro_in, d_r_ro, hc_dim, ple_k, ple_dil, st);
+        q4_ple_conv_res_seqs(d_in, d_gate, d_w, ref_s, d_r_ref, hc_dim, ple_k, ple_dil, st);
+        ck(cudaStreamSynchronize(st), "sync ple ro");
+
+        const auto h_r_ro_out = d_download(d_r_ro, h_r_init.size());
+        const auto h_r_ref_out = d_download(d_r_ref, h_r_init.size());
+        for (size_t i = 0; i < h_r_ro_out.size(); ++i) {
+            if (std::fabs(h_r_ro_out[i] - h_r_ref_out[i]) > 1e-6f) {
+                std::fprintf(stderr, "FAIL ple_ro output mismatch at %zu: ro=%g ref=%g\n",
+                             i, h_r_ro_out[i], h_r_ref_out[i]);
+                std::exit(1);
+            }
+        }
+        if (d_download(d_hist_ro, h_hist_init.size()) != h_hist_init) {
+            std::fprintf(stderr, "FAIL ple_ro mutated hist before commit!\n");
+            std::exit(1);
+        }
+        q4_ple_hist_commit_segs(d_ro_in, 0, csegs, hc_dim, ple_k, ple_dil, st);
+        q4_ple_conv_res_seqs(d_in, d_gate, d_w, keep_s, d_r_ref, hc_dim, ple_k, ple_dil, st);
+        ck(cudaStreamSynchronize(st), "sync ple commit");
+        const auto got_h = d_download(d_hist_ro, h_hist_init.size());
+        const auto exp_h = d_download(d_hist_keep, h_hist_init.size());
+        if (got_h != exp_h) {
+            std::fprintf(stderr, "FAIL ple_commit hist mismatch!\n");
+            std::exit(1);
+        }
+        cudaFree(d_in); cudaFree(d_gate); cudaFree(d_ro_in); cudaFree(d_r_ro); cudaFree(d_r_ref); cudaFree(d_w);
+        cudaFree(d_hist_ro); cudaFree(d_hist_ref); cudaFree(d_hist_keep);
+    }
+
+    // --- 5c. q4_gather_batch_df2_taps ---
+    {
+        constexpr int tap_floats = 5 * 128;
+        auto h_src = make_randn((size_t) total_rows * tap_floats, rng, 1.0f);
+        float* d_src = d_upload(h_src);
+        Q4TapGatherMap gmap{};
+        const int picks[] = {0, 4, 5, 8, 9, 10, 12};
+        gmap.n_rows = 7;
+        for (int i = 0; i < gmap.n_rows; ++i) gmap.src_row[i] = picks[i];
+        float* d_dst = d_alloc<float>((size_t) gmap.n_rows * tap_floats);
+        q4_gather_batch_df2_taps(d_src, d_dst, gmap, tap_floats, st);
+        ck(cudaStreamSynchronize(st), "sync tap gather");
+        const auto h_dst = d_download(d_dst, (size_t) gmap.n_rows * tap_floats);
+        for (int r = 0; r < gmap.n_rows; ++r) {
+            for (int c = 0; c < tap_floats; ++c) {
+                const float g = h_dst[(size_t) r * tap_floats + c];
+                const float e = h_src[(size_t) picks[r] * tap_floats + c];
+                if (g != e) {
+                    std::fprintf(stderr, "FAIL tap_gather r=%d c=%d: got=%g exp=%g\n", r, c, g, e);
+                    std::exit(1);
+                }
+            }
+        }
+        cudaFree(d_src);
+        cudaFree(d_dst);
+    }
+
+    std::printf("[PASS] test_batch_ro_gdn_ple_taps (GDN RO+partial commit kept={0,1,2,4}, PLE RO+commit, DF2 tap gather)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -979,6 +1477,7 @@ int main() {
     test_fdec_xor(rng, st);
     test_gdn_prompt(rng, st);
     test_qsa_select_v2(rng, st);
+    test_batch_ro_gdn_ple_taps(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL PASSED\n");
