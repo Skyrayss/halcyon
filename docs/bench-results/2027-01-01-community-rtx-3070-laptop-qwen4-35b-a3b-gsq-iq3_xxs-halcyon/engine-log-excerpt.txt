@@ -1,0 +1,54 @@
+# every strata serve: line of every variant, 2027-01-01, plus RAM-pressure counts
+# "cold" = first request after the model loaded; "warm" = repeated request, prompt prefix reused
+
+===== strata-halcyon-author.log   host RAM pressure lines: 16
+  strata-poly: the expert cache 3962 -> 3949 experts (4.22 GiB) for the VRAM free now, 142 MiB left
+  strata serve: prompt 43 tokens = 0 reused + 43 read in 4349 ms (9.9 tok/s), 600 generated in 18069 ms (33.2 tok/s), drafts accepted 456 of 559
+
+===== strata-halcyon-v1.log   host RAM pressure lines: 5
+  strata-poly: the expert cache 3962 -> 3950 experts (4.22 GiB) for the VRAM free now, 142 MiB left
+  strata serve: prompt 43 tokens = 0 reused + 43 read in 3215 ms (13.4 tok/s), 600 generated in 13942 ms (43.0 tok/s), drafts accepted 469 of 580
+
+===== strata-halcyon-v2.log   host RAM pressure lines: 0
+  strata-poly: the expert cache 3963 -> 3950 experts (4.22 GiB) for the VRAM free now, 142 MiB left
+  strata serve: prompt 43 tokens = 0 reused + 43 read in 2293 ms (18.7 tok/s), 600 generated in 7655 ms (78.4 tok/s), drafts accepted 466 of 551
+  strata-poly: the expert cache 3965 -> 3952 experts (4.22 GiB) for the VRAM free now, 142 MiB left
+  strata serve: prompt 43 tokens = 0 reused + 43 read in 2275 ms (18.9 tok/s), 600 generated in 7269 ms (82.5 tok/s), drafts accepted 466 of 552
+  strata serve: prompt 43 tokens = 42 reused + 1 read in 65 ms (15.3 tok/s), 600 generated in 4912 ms (122.2 tok/s), drafts accepted 464 of 534
+  strata-poly: the expert cache 3967 -> 3954 experts (4.22 GiB) for the VRAM free now, 142 MiB left
+  strata serve: prompt 47 tokens = 0 reused + 47 read in 2818 ms (16.7 tok/s), 78 generated in 4285 ms (18.2 tok/s), drafts accepted 52 of 71
+  strata serve: prompt 147 tokens = 124 reused + 23 read in 783 ms (29.4 tok/s), 52 generated in 1307 ms (39.8 tok/s), drafts accepted 26 of 39
+  strata serve: prompt 221 tokens = 198 reused + 23 read in 488 ms (47.2 tok/s), 87 generated in 1726 ms (50.4 tok/s), drafts accepted 50 of 69
+
+===== strata-halcyon-v3.log   host RAM pressure lines: 0
+  strata-poly: the expert cache 3964 -> 3951 experts (4.22 GiB) for the VRAM free now, 142 MiB left
+  strata serve: prompt 43 tokens = 0 reused + 43 read in 2242 ms (19.2 tok/s), 600 generated in 8336 ms (72.0 tok/s), drafts accepted 449 of 574
+
+===== strata-halcyon-v4.log   host RAM pressure lines: 0
+  strata-poly: the expert cache 3964 -> 3951 experts (4.22 GiB) for the VRAM free now, 142 MiB left
+  strata serve: prompt 43 tokens = 0 reused + 43 read in 2371 ms (18.1 tok/s), 600 generated in 8016 ms (74.8 tok/s), drafts accepted 475 of 560
+  strata serve: prompt 43 tokens = 42 reused + 1 read in 37 ms (26.8 tok/s), 600 generated in 4856 ms (123.6 tok/s), drafts accepted 471 of 545
+
+===== strata-qwen4-gsq-iq3_xxs.log   host RAM pressure lines: 440
+  strata serve: prompt 1441 tokens = 0 reused + 1441 read in 12485 ms (115.4 tok/s), 83 generated in 9945 ms (8.3 tok/s), drafts accepted 52 of 76
+  strata serve: prompt 43 tokens = 0 reused + 43 read in 2126 ms (20.2 tok/s), 600 generated in 7266 ms (82.6 tok/s), drafts accepted 464 of 553
+  strata serve: prompt 43 tokens = 42 reused + 1 read in 42 ms (24.1 tok/s), 600 generated in 5220 ms (114.9 tok/s), drafts accepted 440 of 555
+
+===== runtime/8080-v2.out  (adopted configuration, process started after the promotion)
+  [strata] Qwen4-35B-A3B: The engine keeps 5 GiB of RAM free for the system and your programs (STRATA_RAM_KEEP_GIB in this model's environment changes it, 0 turns it off)
+  [strata] Qwen4-35B-A3B: The engine keeps 5 GiB of RAM free for the system and your programs (STRATA_RAM_KEEP_GIB in this model's environment changes it, 0 turns it off)
+  ready: http://127.0.0.1:8080/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 524288 tokens, images on)
+  [strata] thinking: 34 of max 600 tokens, 32.8 tok/s, 3 s
+  [strata] thinking: 70 of max 600 tokens, 34.3 tok/s, 4 s
+  [strata] thinking: 150 of max 600 tokens, 49.3 tok/s, 5 s
+  [strata] thinking: 244 of max 600 tokens, 60.3 tok/s, 6 s
+  [strata] thinking: 358 of max 600 tokens, 68.6 tok/s, 7 s
+  [strata] thinking: 465 of max 600 tokens, 74.3 tok/s, 8 s
+  [strata] thinking: 596 of max 600 tokens, 82.0 tok/s, 9 s
+  [strata] done: 600 tokens in 9 s (82.6 tok/s) (length, cancel=False), expert cache 89.6% hit
+  [strata] thinking: 42 of max 600 tokens, 53.8 tok/s, 1 s
+  [strata] thinking: 179 of max 600 tokens, 99.0 tok/s, 2 s
+  [strata] thinking: 326 of max 600 tokens, 114.7 tok/s, 3 s
+  [strata] thinking: 464 of max 600 tokens, 120.5 tok/s, 4 s
+  [strata] thinking: 550 of max 600 tokens, 113.1 tok/s, 5 s
+  [strata] done: 600 tokens in 5 s (114.9 tok/s) (length, cancel=False), expert cache 93.1% hit
