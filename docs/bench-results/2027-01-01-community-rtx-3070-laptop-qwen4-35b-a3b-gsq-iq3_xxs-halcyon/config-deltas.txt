@@ -1,0 +1,36 @@
+Option-by-option deltas, examples/halcyon.example.json -> author -> v1 -> v2 -> v3 -> v4
+(the author config differs from the example only by local paths and the removed --trace-events)
+
+counts                 args  env
+example                   72   61
+author                    71   61
+v1                        70   59
+v2                        70   59
+v3                        70   59
+v4                        70   59
+
+v1 = author minus:
+  --lock-experts
+  STRATA_POLY_MIRROR
+  STRATA_POLY_MIRROR_MAX_GIB
+
+v2 = v1 with:
+  STRATA_PLE_CACHE_ROWS   2097152 -> 262144
+
+v3 = v2 with:
+  --threads               16 -> 8
+  STRATA_PLE_THREADS      16 -> 8
+
+v4 = v3 with:
+  --threads               8 -> 12
+  STRATA_PLE_THREADS      8 -> 12
+  STRATA_PLE_CACHE_ROWS   262144 -> 524288
+
+adopted (docs/bench-results/.../config-adopted.json) = v2's args and env, on port 8080,
+context 524288, sampling top_k 20, vision on the CPU with the BF16 projector.
+Its args are identical to v2 (checked by comparing the arrays).
+
+Unchanged across all variants: --max-context 524288, --kv, --vram-reserve-mib 192,
+--prompt-batch, --expert-swaps, --conversation-cache-slots, --expert-profile, and the 59/61
+environment keys' remaining values (STRATA_QWEN4_PLE_AHEAD=1, STRATA_PLE_GLOBAL_PREFETCH=1,
+STRATA_POLY_HOST_RAM_GUARD_OPT=1, STRATA_POLY_LAZY_KV_COMPACT=1, STRATA_PLE_CACHE_FILE, ...).

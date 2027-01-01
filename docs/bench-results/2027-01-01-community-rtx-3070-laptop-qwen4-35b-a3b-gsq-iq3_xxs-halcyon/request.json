@@ -1,0 +1,12 @@
+{
+  "model": "qwen4-35b-a3b-gsq-iq3_xxs",
+  "messages": [
+    {
+      "role": "user",
+      "content": "用中文从1数到400，每个数字单独一行，不要省略，不要解释。"
+    }
+  ],
+  "max_tokens": 600,
+  "temperature": 0,
+  "stream": false
+}
